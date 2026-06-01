@@ -1,9 +1,8 @@
 import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { storage } from "./storage";
-import { api, sqlValidateInputSchema, sqlValidateOutputSchema, insightInputSchema } from "@shared/routes";
+import { api, insightInputSchema } from "@shared/routes";
 import { z } from "zod";
-import OpenAI from "openai";
 import { db } from "./db";
 import { sql, eq, desc } from "drizzle-orm";
 import multer from "multer";
@@ -12,8 +11,6 @@ import {
   datasets,
   structuredData,
   unstructuredData,
-  knowledgeDocuments,
-  documentChunks,
   datasetQualityMetrics,
   type ColumnInfo,
   type SemanticRole,
@@ -21,21 +18,10 @@ import {
   type QualityReportColumn,
   type ProvenanceInfo,
 } from "@shared/schema";
-import * as documentParser from "./document-parser";
-import * as embeddingService from "./embedding-service";
-import * as ragService from "./rag-service";
 import * as ollamaService from "./ollama-service";
 import * as qualityService from "./quality-service";
 import { executeSqlPipeline } from "./sql-pipeline";
-import { generateTextPrimary, generateTextForValidation, generateTextForSynthesis } from "./services/ai";
-
-const openai = new OpenAI({
-  apiKey: process.env.AI_INTEGRATIONS_OPENROUTER_API_KEY || "not-set",
-  baseURL: process.env.AI_INTEGRATIONS_OPENROUTER_BASE_URL,
-});
-
-const MODEL = "nvidia/nemotron-3-super-120b-a12b:free";
-const OLLAMA_MODEL = "mistral";
+import { generateTextPrimary } from "./services/ai";
 
 // buildDynamicSchema 캐시 (datasetId 기준, TTL 1분)
 const schemaCache = new Map<string, { schema: string; examples: string; columnNames: string[]; cachedAt: number }>();
@@ -44,11 +30,6 @@ const SCHEMA_CACHE_TTL = 60_000; // 1분
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 500 * 1024 * 1024 }, // 500MB limit
-});
-
-const knowledgeUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 500 * 1024 * 1024 }, // 500MB per file
 });
 
 // Fix Korean filename encoding (multer returns latin1 encoded filenames)
@@ -165,14 +146,20 @@ async function buildDynamicSchema(targetDatasetId?: number): Promise<{ schema: s
           const numCol = columns.find(c => c.type === 'number')?.name;
           if (numCol) {
             examples += `Q: "${datasetName}의 ${numCol} 평균"\n`;
-            examples += `A: SELECT AVG(CAST(data->>'${numCol}' AS DECIMAL)) FROM structured_data WHERE dataset_id = ${dataset.id}\n\n`;
+            examples += `A: SELECT AVG(CAST(NULLIF(data->>'${numCol}', '') AS NUMERIC)) FROM structured_data WHERE dataset_id = ${dataset.id}\n\n`;
+          }
+
+          const groupCol = columns.find(c => c.type === 'text' && c !== columns.find(cc => cc.name === textCol))?.name || textCol;
+          if (numCol && groupCol) {
+            examples += `Q: "${datasetName}에서 ${groupCol}별 ${numCol} 평균"\n`;
+            examples += `A: SELECT data->>'${groupCol}' AS ${groupCol}, AVG(CAST(NULLIF(data->>'${numCol}', '') AS NUMERIC)) AS avg_${numCol} FROM structured_data WHERE dataset_id = ${dataset.id} GROUP BY data->>'${groupCol}'\n\n`;
           }
 
           schema += `\n[쿼리 작성 규칙]\n`;
           schema += `1. 테이블: structured_data\n`;
           schema += `2. 필수 조건: WHERE dataset_id = ${dataset.id} (주의: 데이터셋 이름 '${dataset.name}'이 아닌 숫자 ID ${dataset.id}를 사용해야 함)\n`;
           schema += `3. 컬럼 접근: data->>'컬럼명' (예: data->>'${columns[0]?.name || "column"}')\n`;
-          schema += `4. 형변환: 숫자/날짜 비교 시 CAST 필수 (예: 숫자/날짜 비교 시 CAST(data->>'컬럼명' AS 타입) 사용. 타입은 NUMERIC, TIMESTAMP, DATE 중 하나여야 함)\n`;
+          schema += `4. 형변환: 숫자 비교 시 CAST(NULLIF(data->>'컬럼명', '') AS NUMERIC) 형태 필수. 빈 문자열 대비 NULLIF의 두 번째 인자는 반드시 ''(빈 문자열)을 사용할 것 (0이 아님). 날짜는 CAST(data->>'컬럼명' AS DATE)\n`;
 
           // DCAT 3.0 DQV 컨텍스트 보호막: 품질 경고 주입
           const qualityContext = await qualityService.getQualityContext(dataset.id);
@@ -301,23 +288,15 @@ export async function registerRoutes(
 `;
 
       let answer = "결과를 확인해 주세요.";
-      if (process.env.AI_INTEGRATIONS_OPENROUTER_API_KEY) {
-        const summaryCompletion = await openai.chat.completions.create({
-          model: MODEL,
-          messages: [
-            { role: "system", content: "당신은 친절한 데이터 분석 어시스턴트입니다. 자연스럽고 간결한 한국어로 답변하세요." },
-            { role: "user", content: summaryPrompt },
-          ],
-          max_tokens: 512,
+      try {
+        answer = await generateTextPrimary({
+          systemPrompt: "당신은 친절한 데이터 분석 어시스턴트입니다. 자연스럽고 간결한 한국어로 답변하세요.",
+          userPrompt: summaryPrompt,
+          temperature: 0.2,
+          maxTokens: 512,
         });
-        answer = summaryCompletion.choices[0]?.message?.content || answer;
-      } else {
-        const result = await ollamaService.generateWithOllama(
-          OLLAMA_MODEL, summaryPrompt,
-          "당신은 친절한 데이터 분석 어시스턴트입니다. 자연스럽고 간결한 한국어로 답변하세요.",
-          { temperature: 0.2, maxTokens: 400 },
-        );
-        answer = result.response || answer;
+      } catch {
+        // fallback 실패 시 기본 답변 유지
       }
 
       let finalAnswer = answer;
@@ -350,42 +329,7 @@ export async function registerRoutes(
     }
   });
 
-  // === 의도 분류 함수 ===
-  type IntentMode = "sql_only" | "rag_only" | "hybrid";
-
-  function classifyIntent(
-    message: string,
-    hasDataset: boolean,
-    hasKnowledgeBase: boolean,
-  ): { mode: IntentMode; reason: string } {
-    if (hasDataset && !hasKnowledgeBase) {
-      return { mode: "sql_only", reason: "데이터셋만 존재" };
-    }
-    if (!hasDataset && hasKnowledgeBase) {
-      return { mode: "rag_only", reason: "지식베이스만 존재" };
-    }
-    if (!hasDataset && !hasKnowledgeBase) {
-      return { mode: "rag_only", reason: "데이터 소스 없음" };
-    }
-
-    // 둘 다 있을 때 키워드로 세분화
-    const sqlKeywords = /매출|합계|평균|건수|수량|총|최대|최소|개수|통계|증가|감소|비교|추이|순위|상위|하위|집계|분기|월별|연도|기간/;
-    const ragKeywords = /보고서|매뉴얼|규정|정의|문서|가이드|안내|정책|절차|원칙|조항|지침|설명서/;
-
-    const hasSqlKeyword = sqlKeywords.test(message);
-    const hasRagKeyword = ragKeywords.test(message);
-
-    if (hasSqlKeyword && !hasRagKeyword) {
-      return { mode: "sql_only", reason: "데이터 분석 키워드 감지" };
-    }
-    if (hasRagKeyword && !hasSqlKeyword) {
-      return { mode: "rag_only", reason: "문서 참조 키워드 감지" };
-    }
-
-    return { mode: "hybrid", reason: "복합 분석 필요" };
-  }
-
-  // === 통합 분석 (hybrid) SSE 엔드포인트 ===
+  // === SQL 채팅 SSE 엔드포인트 ===
   app.post("/api/chat/hybrid", async (req, res) => {
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -404,192 +348,9 @@ export async function registerRoutes(
     try {
       const { message, datasetId } = api.chat.hybrid.input.parse(req.body);
 
-      // 1. 데이터 소스 확인
-      sendEvent("step", { step: "classifying", label: "분석 모드 판별 중..." });
+      sendEvent("step", { step: "generating_sql", label: "SQL 생성 중..." });
+      sendEvent("intent", { mode: "sql_only", reason: "SQL 분석 모드" });
 
-      const hasDataset = datasetId != null;
-
-      // 지식베이스 문서 존재 여부 확인
-      const kbCountResult = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(knowledgeDocuments)
-        .where(eq(knowledgeDocuments.status, "ready"));
-      const hasKnowledgeBase = Number(kbCountResult[0]?.count ?? 0) > 0;
-
-      // 2. 의도 분류
-      const intent = classifyIntent(message, hasDataset, hasKnowledgeBase);
-      sendEvent("intent", { mode: intent.mode, reason: intent.reason });
-
-      // 3. 모드별 실행
-      if (intent.mode === "sql_only") {
-        const { schema: dynamicSchema, examples: dynamicExamples, columnNames } = await buildDynamicSchema(datasetId);
-
-        const pipelineResult = await executeSqlPipeline({
-          userQuestion: message,
-          datasetId,
-          dynamicSchema,
-          dynamicExamples,
-          columnNames,
-          onEvent: sendEvent,
-        });
-
-        if (!pipelineResult.generatedSql) {
-          sendEvent("done", { answer: "데이터셋을 선택하거나 업로드해주세요.", sql: "", data: [], sources: [], mode: "sql_only" });
-          res.end();
-          return;
-        }
-
-        if (pipelineResult.lastError) {
-          sendEvent("done", {
-            answer: "SQL 실행에 실패했습니다. 다른 방식으로 질문해 주세요.",
-            sql: pipelineResult.generatedSql, data: [], sources: [], mode: "sql_only",
-            error: pipelineResult.lastError, validation: pipelineResult.validation,
-          });
-          res.end();
-          return;
-        }
-
-        const flatRows = flattenJsonbRows(pipelineResult.queryResult);
-        sendEvent("data", { rows: flatRows, rowCount: flatRows.length });
-
-        const provenance = datasetId
-          ? await qualityService.getProvenanceInfo(datasetId)
-          : null;
-        sendEvent("done", { mode: "sql_only", validation: pipelineResult.validation, provenance });
-        res.end();
-
-      } else if (intent.mode === "rag_only") {
-        // RAG 전용 파이프라인
-        sendEvent("step", { step: "searching_docs", label: "문서 검색 중..." });
-        const ragResult = await ragService.queryRag(message);
-
-        sendEvent("rag", { sources: ragResult.sources });
-        sendEvent("step", { step: "synthesizing", label: "답변 생성 중..." });
-        sendEvent("done", {
-          answer: ragResult.answer,
-          sql: "", data: [],
-          sources: ragResult.sources,
-          mode: "rag_only",
-        });
-        res.end();
-
-      } else {
-        // hybrid 모드: 병렬 실행
-        sendEvent("step", { step: "generating_sql", label: "SQL 생성 + 문서 검색 병렬 실행 중..." });
-
-        const sqlPipeline = async () => {
-          const { schema: dynamicSchema, examples: dynamicExamples, columnNames } = await buildDynamicSchema(datasetId);
-
-          const result = await executeSqlPipeline({
-            userQuestion: message,
-            datasetId,
-            dynamicSchema,
-            dynamicExamples,
-            columnNames,
-          });
-
-          return {
-            sql: result.generatedSql,
-            data: result.lastError ? [] : flattenJsonbRows(result.queryResult),
-            error: result.lastError,
-            validation: result.validation,
-          };
-        };
-
-        const ragPipeline = async () => {
-          const context = await ragService.hybridSearch(message, 3);
-          return context.results;
-        };
-
-        const [sqlResult, ragResult] = await Promise.allSettled([sqlPipeline(), ragPipeline()]);
-
-        const sqlData = sqlResult.status === "fulfilled" ? sqlResult.value : { sql: "", data: [], error: "SQL 파이프라인 실패", validation: undefined };
-        const ragSources = ragResult.status === "fulfilled" ? ragResult.value : [];
-
-        // SQL 결과/RAG 출처 전송
-        if (sqlData.sql) sendEvent("sql", { sql: sqlData.sql });
-        if (sqlData.validation) sendEvent("validation", sqlData.validation);
-        if (sqlData.data.length > 0) sendEvent("data", { rows: sqlData.data, rowCount: sqlData.data.length });
-        if (ragSources.length > 0) sendEvent("rag", { sources: ragSources });
-
-        // 통합 요약 생성
-        sendEvent("step", { step: "synthesizing", label: "통합 분석 중..." });
-
-        const sqlSection = sqlData.data.length > 0
-          ? `## 정형 데이터 (SQL 분석 결과)\n쿼리: ${sqlData.sql}\n결과: ${JSON.stringify(sqlData.data.slice(0, 10))}`
-          : sqlData.error ? `## 정형 데이터\nSQL 실행 실패: ${sqlData.error}` : "";
-
-        const ragSection = ragSources.length > 0
-          ? `## 관련 문서 (지식베이스)\n${ragSources.map((s, i) => `[출처 ${i + 1}: ${s.documentName}${s.pageNumber ? ` (${s.pageNumber}페이지)` : ""}]\n${s.content}`).join("\n\n---\n\n")}`
-          : "";
-
-        const synthesisPrompt = `## 질문: ${message}
-
-${sqlSection}
-
-${ragSection}
-
-위 데이터와 문서를 종합하여 한국어로 답변하세요. 수치는 데이터에서, 맥락은 문서에서 인용하세요. 출처를 명시하세요.`;
-
-        let synthesizedAnswer = "";
-        if (process.env.AI_INTEGRATIONS_OPENROUTER_API_KEY) {
-          const completion = await openai.chat.completions.create({
-            model: MODEL,
-            messages: [
-              { role: "system", content: "당신은 정형 데이터(SQL 분석 결과)와 비정형 문서(지식베이스)를 종합 분석하는 AI 어시스턴트입니다. 한국어로 답변합니다." },
-              { role: "user", content: synthesisPrompt },
-            ],
-            temperature: 0.2,
-            max_tokens: 2000,
-          });
-          synthesizedAnswer = completion.choices[0]?.message?.content || "";
-        } else {
-          const result = await ollamaService.generateWithOllama(
-            OLLAMA_MODEL, synthesisPrompt,
-            "당신은 정형 데이터(SQL 분석 결과)와 비정형 문서(지식베이스)를 종합 분석하는 AI 어시스턴트입니다. 한국어로 답변합니다.",
-            { temperature: 0.2, maxTokens: 2000 },
-          );
-          synthesizedAnswer = result.response || "통합 답변 생성에 실패했습니다.";
-        }
-
-        sendEvent("done", {
-          answer: synthesizedAnswer,
-          sql: sqlData.sql,
-          data: sqlData.data,
-          sources: ragSources,
-          mode: "hybrid",
-          validation: sqlData.validation,
-        });
-        res.end();
-      }
-    } catch (err: any) {
-      if (err.name === "AbortError") return;
-      console.error("Hybrid chat error:", err);
-      try {
-        sendEvent("error", { message: err.message || "Internal server error" });
-      } catch {}
-      res.end();
-    }
-  });
-
-  // === SSE 스트리밍 엔드포인트 ===
-  app.post("/api/sql-chat-stream", async (req, res) => {
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    });
-
-    const sendEvent = (event: string, data: any) => {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
-
-    const abortController = new AbortController();
-    req.on("close", () => abortController.abort());
-
-    try {
-      const { message, datasetId } = api.chat.sql.input.parse(req.body);
       const { schema: dynamicSchema, examples: dynamicExamples, columnNames } = await buildDynamicSchema(datasetId);
 
       const pipelineResult = await executeSqlPipeline({
@@ -602,23 +363,16 @@ ${ragSection}
       });
 
       if (!pipelineResult.generatedSql) {
-        sendEvent("done", {
-          answer: "데이터셋을 선택하거나 업로드해주세요.",
-          sql: "", data: [], suggestedQuestions: [],
-        });
+        sendEvent("done", { answer: "데이터셋을 선택하거나 업로드해주세요.", sql: "", data: [], mode: "sql_only" });
         res.end();
         return;
       }
 
       if (pipelineResult.lastError) {
         sendEvent("done", {
-          answer: "죄송합니다. 해당 질문에 대한 쿼리를 실행할 수 없습니다. 다른 방식으로 질문해 주시겠어요?",
-          sql: pipelineResult.generatedSql,
-          data: [],
-          error: pipelineResult.lastError,
-          suggestedQuestions: [],
-          validation: pipelineResult.validation,
-          pipelineLog: pipelineResult.pipelineLog,
+          answer: "SQL 실행에 실패했습니다. 다른 방식으로 질문해 주세요.",
+          sql: pipelineResult.generatedSql, data: [], mode: "sql_only",
+          error: pipelineResult.lastError, validation: pipelineResult.validation,
         });
         res.end();
         return;
@@ -630,22 +384,18 @@ ${ragSection}
       const provenance = datasetId
         ? await qualityService.getProvenanceInfo(datasetId)
         : null;
-
-      sendEvent("done", {
-        validation: pipelineResult.validation,
-        provenance,
-        pipelineLog: pipelineResult.pipelineLog,
-      });
+      sendEvent("done", { mode: "sql_only", validation: pipelineResult.validation, provenance });
       res.end();
     } catch (err: any) {
       if (err.name === "AbortError") return;
-      console.error("Stream chat error:", err);
+      console.error("SQL chat error:", err);
       try {
         sendEvent("error", { message: err.message || "Internal server error" });
       } catch {}
       res.end();
     }
   });
+
 
   // === Dataset Management API ===
 
@@ -1235,97 +985,19 @@ ${ragSection}
     }
   });
 
-  // LLM 기반 SQL 검증
-  app.post("/api/sql-validate", async (req, res) => {
-    try {
-      const input = sqlValidateInputSchema.parse(req.body);
-
-      const systemPrompt = `너는 SQL 검증 전문가다. 아래 기준으로 SQL을 검사하고 반드시 JSON만 출력하라.
-판정 기준:
-- pass: 질문 의도와 SQL이 일치하고 실행 오류 없음
-- warn: 실행은 되지만 질문 의도와 다소 다르거나, 결과가 0행이거나, 비효율적
-- fail: 실행 오류 있거나 질문과 완전히 다른 SQL
-
-출력 형식 (JSON만, 설명 없음):
-{"verdict": "pass"|"warn"|"fail", "summary": "한 문장 판정 이유", "checks": ["항목1", "항목2"]}`;
-
-      const userPrompt = `질문: ${input.userQuestion}
-SQL: ${input.sql}
-실행 오류: ${input.executionError || "없음"}
-결과 행 수: ${input.resultRowCount ?? "미확인"}`;
-
-      const raw = await generateTextForValidation({
-        systemPrompt,
-        userPrompt,
-        temperature: 0,
-        maxTokens: 350,
-      });
-
-      const jsonMatch = raw.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) {
-        return res.status(500).json({ message: "검증 모델 응답에서 JSON을 추출할 수 없습니다." });
-      }
-
-      const parsed = sqlValidateOutputSchema.parse(JSON.parse(jsonMatch[0]));
-      res.json(parsed);
-    } catch (err) {
-      console.error("SQL validate error:", err);
-      res.status(500).json({ message: "SQL 검증에 실패했습니다." });
-    }
-  });
-
-  // AI 인사이트 생성 (3단계 멀티모델 파이프라인)
+  // AI 인사이트 생성
   app.post("/api/insight", async (req, res) => {
     try {
       const { systemPrompt, userPrompt } = insightInputSchema.parse(req.body);
 
-      // 1단계: PRIMARY 초안 + VALIDATION 보완 (병렬)
-      const [primaryDraft, complementResult] = await Promise.all([
-        generateTextPrimary({
-          systemPrompt,
-          userPrompt,
-          temperature: 0.2,
-          maxTokens: 900,
-        }),
-        generateTextForValidation({
-          systemPrompt:
-            "너는 데이터 분석 보조자다. 다른 분석가의 결과를 보완하는 짧은 추가 관점만 제시한다. 중복 설명 금지. bullet point만 사용.",
-          userPrompt: `${userPrompt}\n\n위 데이터를 보고 주요 분석가가 놓치기 쉬운 관점이나 주의사항을 3가지 이내로 간결하게 제시하라.`,
-          temperature: 0.3,
-          maxTokens: 180,
-        }).catch(() => null),
-      ]);
+      const insight = await generateTextPrimary({
+        systemPrompt,
+        userPrompt,
+        temperature: 0.2,
+        maxTokens: 900,
+      });
 
-      // 2단계: 보완이 있으면 SYNTHESIS로 통합, 없으면 초안 그대로
-      let finalInsight = primaryDraft;
-
-      if (complementResult) {
-        try {
-          finalInsight = await generateTextForSynthesis({
-            systemPrompt:
-              "너는 데이터 분석 통합 전문가다. 두 분석 결과를 하나로 통합하되, 출처를 언급하지 않고 자연스럽게 합쳐라.",
-            userPrompt: `아래 두 분석을 통합해 최종 인사이트를 작성해라.
-
-[주요 분석]
-${primaryDraft}
-
-[보완 관점]
-${complementResult}
-
-규칙:
-- [주요 분석]의 구조([사용된 주요 컬럼] / [핵심 관찰] / [결론 및 시사점] / [주의 사항])를 그대로 유지할 것
-- [보완 관점]에서 가치 있는 내용만 자연스럽게 통합하되 중복 제거
-- 새로운 추측이나 데이터 외부 지식 추가 금지
-- 분석 출처(어느 모델인지)는 언급하지 말 것`,
-            temperature: 0.2,
-            maxTokens: 900,
-          });
-        } catch {
-          // SYNTHESIS 실패 시 PRIMARY 초안 사용
-        }
-      }
-
-      res.json({ insight: finalInsight });
+      res.json({ insight });
     } catch (err) {
       console.error("Insight generation error:", err);
       res.status(500).json({ message: "인사이트 생성에 실패했습니다." });
@@ -1359,38 +1031,8 @@ ${complementResult}
 
         if (dataset.dataType === "unstructured") {
           questions.push(`${datasetName}의 내용을 요약해줘`);
-
-          try {
-            // 실제 데이터 내용에서 키워드 추출
-            const samples = await db
-              .select({ content: unstructuredData.rawContent })
-              .from(unstructuredData)
-              .where(eq(unstructuredData.datasetId, dataset.id))
-              .limit(10); // [최적화] 속도 개선을 위해 샘플링 개수 축소 (50 -> 10)
-
-            const textContent = samples
-              .map((s) => s.content)
-              .filter((c) => c)
-              .join(" ");
-
-            if (textContent) {
-              const keywords = embeddingService.extractKeywords(textContent);
-              // 상위 키워드 3개로 질문 생성
-              for (const keyword of keywords.slice(0, 3)) {
-                questions.push(
-                  `${datasetName}에서 "${keyword}" 관련 내용 찾아줘`,
-                );
-              }
-            }
-          } catch (err) {
-            console.error("Error generating keyword questions:", err);
-          }
-
-          // 키워드가 부족할 경우 기본 질문 추가
-          if (questions.length < 2) {
-            questions.push(`${datasetName}의 핵심 주제가 뭐야?`);
-            questions.push(`${datasetName}에 어떤 내용이 포함되어 있어?`);
-          }
+          questions.push(`${datasetName}의 핵심 주제가 뭐야?`);
+          questions.push(`${datasetName}에 어떤 내용이 포함되어 있어?`);
         } else if (dataset.columnInfo) {
           try {
             const columns: ColumnInfo[] = JSON.parse(dataset.columnInfo);
@@ -1493,262 +1135,13 @@ ${complementResult}
     }
   });
 
-  // === Knowledge Base (RAG) API ===
-
-  // List all knowledge documents
-  app.get("/api/knowledge-base/documents", async (req, res) => {
-    try {
-      const docs = await db
-        .select()
-        .from(knowledgeDocuments)
-        .orderBy(desc(knowledgeDocuments.createdAt));
-      res.json(docs);
-    } catch (err) {
-      console.error("Get knowledge documents error:", err);
-      res.status(500).json({ message: "Failed to get documents" });
-    }
-  });
-
-  // Get knowledge base stats
-  app.get("/api/knowledge-base/stats", async (req, res) => {
-    try {
-      const stats = await ragService.getDocumentStats();
-      res.json(stats);
-    } catch (err) {
-      console.error("Get knowledge stats error:", err);
-      res.status(500).json({ message: "Failed to get stats" });
-    }
-  });
-
-  // Upload documents (multi-file support)
-  app.post(
-    "/api/knowledge-base/upload",
-    knowledgeUpload.array("files", 50),
-    async (req, res) => {
-      try {
-        const files = req.files as Express.Multer.File[];
-
-        if (!files || files.length === 0) {
-          return res
-            .status(400)
-            .json({ message: "파일이 업로드되지 않았습니다" });
-        }
-
-        // Check total size limit (500MB)
-        const totalSize = files.reduce((sum, f) => sum + f.size, 0);
-        if (totalSize > 500 * 1024 * 1024) {
-          return res
-            .status(400)
-            .json({ message: "총 파일 크기가 500MB를 초과합니다" });
-        }
-
-        const results: any[] = [];
-        const errors: any[] = [];
-
-        for (const file of files) {
-          try {
-            // Decode filename for proper Korean support
-            const decodedFilename = decodeFilename(file.originalname);
-
-            // Validate file type
-            if (!documentParser.isValidFileType(decodedFilename)) {
-              errors.push({
-                fileName: decodedFilename,
-                error:
-                  "지원하지 않는 파일 형식입니다 (PDF, DOC, DOCX, PPT, PPTX만 가능)",
-              });
-              continue;
-            }
-
-            // Create document record
-            const [newDoc] = await db
-              .insert(knowledgeDocuments)
-              .values({
-                name: decodedFilename.replace(/\.[^/.]+$/, ""),
-                fileName: decodedFilename,
-                fileType: documentParser.getFileType(decodedFilename),
-                fileSize: file.size,
-                status: "processing",
-              })
-              .returning();
-
-            // Process document asynchronously
-            processDocument(newDoc.id, file.buffer, decodedFilename).catch(
-              (err) => {
-                console.error(`Failed to process document ${newDoc.id}:`, err);
-              },
-            );
-
-            results.push({
-              id: newDoc.id,
-              fileName: decodedFilename,
-              status: "processing",
-            });
-          } catch (fileErr: any) {
-            errors.push({
-              fileName: decodeFilename(file.originalname),
-              error: fileErr.message,
-            });
-          }
-        }
-
-        res.json({
-          success: results.length > 0,
-          uploaded: results,
-          errors: errors.length > 0 ? errors : undefined,
-        });
-      } catch (err) {
-        console.error("Knowledge upload error:", err);
-        res.status(500).json({ message: "파일 업로드에 실패했습니다" });
-      }
-    },
-  );
-
-  // RAG query endpoint
-  app.post("/api/rag/query", async (req, res) => {
-    try {
-      const { query } = req.body;
-
-      if (!query || typeof query !== "string") {
-        return res.status(400).json({ message: "질문을 입력해주세요" });
-      }
-
-      const result = await ragService.queryRag(query);
-      res.json(result);
-    } catch (err) {
-      console.error("RAG query error:", err);
-      res.status(500).json({ message: "질문 처리에 실패했습니다" });
-    }
-  });
-
-  // Search documents
-  app.post("/api/knowledge-base/search", async (req, res) => {
-    try {
-      const { query, topK = 5 } = req.body;
-
-      if (!query || typeof query !== "string") {
-        return res.status(400).json({ message: "검색어를 입력해주세요" });
-      }
-
-      const searchContext = await ragService.hybridSearch(query, topK);
-      res.json(searchContext);
-    } catch (err) {
-      console.error("Knowledge search error:", err);
-      res.status(500).json({ message: "검색에 실패했습니다" });
-    }
-  });
-
-  // Delete knowledge document
-  app.delete("/api/knowledge-base/documents/:id", async (req, res) => {
-    try {
-      const id = parseInt(req.params.id);
-
-      const [doc] = await db
-        .select()
-        .from(knowledgeDocuments)
-        .where(eq(knowledgeDocuments.id, id))
-        .limit(1);
-
-      if (!doc) {
-        return res.status(404).json({ message: "문서를 찾을 수 없습니다" });
-      }
-
-      // Delete chunks first (cascade should handle this, but explicit)
-      await db.delete(documentChunks).where(eq(documentChunks.documentId, id));
-
-      // Delete document
-      await db.delete(knowledgeDocuments).where(eq(knowledgeDocuments.id, id));
-
-      res.json({ message: "문서가 삭제되었습니다" });
-    } catch (err) {
-      console.error("Delete knowledge document error:", err);
-      res.status(500).json({ message: "문서 삭제에 실패했습니다" });
-    }
-  });
-
-  // RAG Model Management APIs
-
-  // Get all RAG models
-  app.get("/api/rag/models", async (req, res) => {
-    try {
-      const models = ragService.getRagModels();
-      res.json({ models });
-    } catch (err) {
-      console.error("Get RAG models error:", err);
-      res.status(500).json({ message: "모델 목록을 가져오는데 실패했습니다" });
-    }
-  });
-
-  // Update all RAG models (for batch updates)
-  app.put("/api/rag/models", async (req, res) => {
-    try {
-      const { models } = req.body;
-      if (!Array.isArray(models)) {
-        return res.status(400).json({ message: "잘못된 요청입니다" });
-      }
-      ragService.setRagModels(models);
-      res.json({ models: ragService.getRagModels() });
-    } catch (err) {
-      console.error("Update RAG models error:", err);
-      res.status(500).json({ message: "모델 업데이트에 실패했습니다" });
-    }
-  });
-
-  // Toggle RAG model enabled/disabled
-  app.patch("/api/rag/models/:id/toggle", async (req, res) => {
-    try {
-      const modelId = decodeURIComponent(req.params.id);
-      const { enabled } = req.body;
-
-      if (typeof enabled !== "boolean") {
-        return res.status(400).json({ message: "enabled 값이 필요합니다" });
-      }
-
-      const models = ragService.toggleRagModel(modelId, enabled);
-      res.json({ models });
-    } catch (err) {
-      console.error("Toggle RAG model error:", err);
-      res.status(500).json({ message: "모델 토글에 실패했습니다" });
-    }
-  });
-
-  // Add new RAG model
-  app.post("/api/rag/models", async (req, res) => {
-    try {
-      const { id, name } = req.body;
-
-      if (!id || !name) {
-        return res.status(400).json({ message: "모델 ID와 이름이 필요합니다" });
-      }
-
-      const models = ragService.addRagModel(id, name);
-      res.json({ models });
-    } catch (err) {
-      console.error("Add RAG model error:", err);
-      res.status(500).json({ message: "모델 추가에 실패했습니다" });
-    }
-  });
-
-  // Remove RAG model
-  app.delete("/api/rag/models/:id", async (req, res) => {
-    try {
-      const modelId = decodeURIComponent(req.params.id);
-      const models = ragService.removeRagModel(modelId);
-      res.json({ models });
-    } catch (err) {
-      console.error("Remove RAG model error:", err);
-      res.status(500).json({ message: "모델 삭제에 실패했습니다" });
-    }
-  });
-
   // Ollama API Endpoints
 
   // Get Ollama configuration
   app.get("/api/ollama/config", async (req, res) => {
     try {
       const config = ollamaService.getOllamaConfig();
-      const ollamaModel = ragService.getOllamaModel();
-      res.json({ ...config, model: ollamaModel });
+      res.json(config);
     } catch (err) {
       console.error("Get Ollama config error:", err);
       res
@@ -1760,19 +1153,14 @@ ${complementResult}
   // Update Ollama configuration
   app.put("/api/ollama/config", async (req, res) => {
     try {
-      const { baseUrl, enabled, model } = req.body;
+      const { baseUrl, enabled } = req.body;
 
       if (baseUrl !== undefined && enabled !== undefined) {
         ollamaService.setOllamaConfig(baseUrl, enabled);
       }
 
-      if (model) {
-        ragService.setOllamaModel(model);
-      }
-
       const config = ollamaService.getOllamaConfig();
-      const ollamaModel = ragService.getOllamaModel();
-      res.json({ ...config, model: ollamaModel });
+      res.json(config);
     } catch (err) {
       console.error("Update Ollama config error:", err);
       res.status(500).json({ message: "Ollama 설정 업데이트에 실패했습니다" });
@@ -1806,148 +1194,5 @@ ${complementResult}
     res.json({ models: ollamaService.RECOMMENDED_OLLAMA_MODELS });
   });
 
-  // 지식베이스 재인덱싱: embedding이 null인 청크에 임베딩 생성
-  app.post("/api/knowledge-base/reindex", async (req, res) => {
-    try {
-      // embedding이 null인 청크 조회
-      const nullChunks = await db
-        .select({
-          id: documentChunks.id,
-          content: documentChunks.content,
-        })
-        .from(documentChunks)
-        .where(sql`${documentChunks.embedding} IS NULL`)
-        .limit(1000);
-
-      if (nullChunks.length === 0) {
-        return res.json({ total: 0, completed: 0, failed: 0, message: "모든 청크에 임베딩이 존재합니다" });
-      }
-
-      let completed = 0;
-      let failed = 0;
-      const batchSize = 5;
-
-      for (let i = 0; i < nullChunks.length; i += batchSize) {
-        const batch = nullChunks.slice(i, i + batchSize);
-        const results = await Promise.allSettled(
-          batch.map(async (chunk) => {
-            const embResult = await embeddingService.generateEmbedding(chunk.content);
-            if (embResult.embedding.length > 0) {
-              await db
-                .update(documentChunks)
-                .set({ embedding: embResult.embedding })
-                .where(eq(documentChunks.id, chunk.id));
-              return true;
-            }
-            throw new Error("임베딩 생성 실패");
-          }),
-        );
-
-        for (const result of results) {
-          if (result.status === "fulfilled") {
-            completed++;
-          } else {
-            failed++;
-          }
-        }
-      }
-
-      res.json({
-        total: nullChunks.length,
-        completed,
-        failed,
-        message: `${completed}개 청크 임베딩 생성 완료${failed > 0 ? `, ${failed}개 실패` : ""}`,
-      });
-    } catch (err) {
-      console.error("Reindex error:", err);
-      res.status(500).json({ message: "재인덱싱에 실패했습니다" });
-    }
-  });
-
   return httpServer;
-}
-
-// Async document processing function
-async function processDocument(
-  docId: number,
-  buffer: Buffer,
-  fileName: string,
-): Promise<void> {
-  try {
-    // Parse document
-    const parsed = await documentParser.parseDocument(buffer, fileName, "");
-
-    // Update document with page count
-    await db
-      .update(knowledgeDocuments)
-      .set({
-        pageCount: parsed.pageCount,
-        hasOcr: parsed.hasOcr,
-      })
-      .where(eq(knowledgeDocuments.id, docId));
-
-    // Chunk the text
-    const chunks = documentParser.chunkText(parsed.text, {
-      chunkSize: 500,
-      chunkOverlap: 50,
-    });
-
-    if (chunks.length === 0) {
-      await db
-        .update(knowledgeDocuments)
-        .set({
-          status: "error",
-          errorMessage: "문서에서 텍스트를 추출할 수 없습니다",
-        })
-        .where(eq(knowledgeDocuments.id, docId));
-      return;
-    }
-
-    // 청크 저장 + 임베딩 생성 (Ollama 활성화 시)
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkContent = chunks[i];
-      let embedding: number[] | null = null;
-
-      try {
-        const embResult = await embeddingService.generateEmbedding(chunkContent);
-        if (embResult.embedding.length > 0) {
-          embedding = embResult.embedding;
-        }
-      } catch (embErr) {
-        // 임베딩 실패 시 null로 저장 (그레이스풀 폴백)
-        console.error(`청크 ${i} 임베딩 생성 실패:`, embErr);
-      }
-
-      await db.insert(documentChunks).values({
-        documentId: docId,
-        chunkIndex: i,
-        content: chunkContent,
-        pageNumber: Math.floor((i / chunks.length) * parsed.pageCount) + 1,
-        embedding: embedding,
-      });
-    }
-
-    // Update document status
-    await db
-      .update(knowledgeDocuments)
-      .set({
-        status: "ready",
-        chunkCount: chunks.length,
-        updatedAt: new Date(),
-      })
-      .where(eq(knowledgeDocuments.id, docId));
-
-    console.log(
-      `Document ${docId} processed successfully: ${chunks.length} chunks`,
-    );
-  } catch (error: any) {
-    console.error(`Document ${docId} processing error:`, error);
-    await db
-      .update(knowledgeDocuments)
-      .set({
-        status: "error",
-        errorMessage: error.message || "문서 처리 중 오류가 발생했습니다",
-      })
-      .where(eq(knowledgeDocuments.id, docId));
-  }
 }
