@@ -6,8 +6,44 @@ const openai = new OpenAI({
   baseURL: process.env.AI_INTEGRATIONS_OPENROUTER_BASE_URL,
 });
 
-const PRIMARY_MODEL = "nvidia/nemotron-3-super-120b-a12b:free";
+const DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3-super-120b-a12b:free";
 const OLLAMA_MODEL = "mistral";
+
+export const OPENROUTER_FREE_MODELS = [
+  { id: "nvidia/nemotron-3-super-120b-a12b:free", name: "Nemotron Super 120B", paramSize: "120B" },
+  { id: "mistralai/devstral-2512:free", name: "Devstral", paramSize: "24B" },
+  { id: "mistralai/mistral-small-3.2-24b-instruct:free", name: "Mistral Small 3.2", paramSize: "24B" },
+  { id: "google/gemma-3-27b-it:free", name: "Gemma 3 27B", paramSize: "27B" },
+  { id: "qwen/qwen3-32b:free", name: "Qwen3 32B", paramSize: "32B" },
+];
+
+export type FallbackType = "local" | "external";
+
+export interface FallbackConfig {
+  type: FallbackType;
+  localModel: string;
+  externalModel: string;
+}
+
+let fallbackConfig: FallbackConfig = {
+  type: "external",
+  localModel: "",
+  externalModel: DEFAULT_OPENROUTER_MODEL,
+};
+
+export function getFallbackConfig(): FallbackConfig {
+  return { ...fallbackConfig };
+}
+
+export function setFallbackConfig(config: Partial<FallbackConfig>): void {
+  if (config.type) fallbackConfig.type = config.type;
+  if (config.localModel !== undefined) fallbackConfig.localModel = config.localModel;
+  if (config.externalModel !== undefined) fallbackConfig.externalModel = config.externalModel;
+}
+
+export function getOpenRouterModel(): string {
+  return fallbackConfig.externalModel;
+}
 
 interface GenerateParams {
   systemPrompt: string;
@@ -50,15 +86,6 @@ export async function generateTextPrimary(params: GenerateParams): Promise<strin
   } catch {
     // Ollama 실패 시 OpenRouter fallback
   }
-  return callOpenRouter(PRIMARY_MODEL, params);
+  return callOpenRouter(fallbackConfig.externalModel, params);
 }
 
-// SQL 검증용 (기존 모델과 동일 패턴)
-export async function generateTextForValidation(params: GenerateParams): Promise<string> {
-  return generateTextPrimary(params);
-}
-
-// 인사이트 통합용 (기존 모델과 동일 패턴)
-export async function generateTextForSynthesis(params: GenerateParams): Promise<string> {
-  return generateTextPrimary(params);
-}

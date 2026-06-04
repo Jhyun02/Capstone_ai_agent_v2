@@ -1,5 +1,6 @@
 import { MessageSquare, Database, Settings, Menu } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { BeeIcon } from "@/components/BeeIcon";
 
 export type TabType = 'chat' | 'database' | 'settings';
 
@@ -29,15 +30,18 @@ export function TopNav({ activeTab, onTabChange, onMenuClick }: TopNavProps) {
             <Menu className="w-5 h-5" />
           </Button>
           
-          <div className="flex flex-col">
-            <h1 className="text-base sm:text-xl font-bold text-foreground truncate">
-              {activeTab === 'settings' ? '설정' : '데이터 코파일럿'}
-            </h1>
-            <p className="text-[10px] sm:text-xs text-muted-foreground hidden sm:block">
-              {activeTab === 'settings'
-                ? '모델과 설정을 조정하세요'
-                : '질문하면 SQL과 차트를 바로 만들어 드립니다'}
-            </p>
+          <div className="flex items-center gap-2">
+            <BeeIcon size={32} />
+            <div className="flex flex-col">
+              <h1 className="text-base sm:text-xl font-bold text-foreground truncate">
+                {activeTab === 'settings' ? '설정' : '쿼비'}
+              </h1>
+              <p className="text-[10px] sm:text-xs text-muted-foreground hidden sm:block">
+                {activeTab === 'settings'
+                  ? '모델과 설정을 조정하세요'
+                  : '질문하면 SQL과 차트를 바로 만들어 드립니다'}
+              </p>
+            </div>
           </div>
         </div>
 

@@ -1,15 +1,14 @@
 import OpenAI from "openai";
-import { db } from "./db";
-import { sql } from "drizzle-orm";
 import * as ollamaService from "./ollama-service";
+import * as duckdb from "./duckdb-service";
 import type { SqlValidationItem, SqlValidation } from "@shared/routes";
+import { getOpenRouterModel, getFallbackConfig } from "./services/ai";
 
 const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENROUTER_API_KEY || "not-set",
   baseURL: process.env.AI_INTEGRATIONS_OPENROUTER_BASE_URL,
 });
 
-const MODEL = "nvidia/nemotron-3-super-120b-a12b:free";
 const OLLAMA_MODEL = "mistral";
 const MAX_RETRIES = 1;
 
@@ -17,10 +16,7 @@ const MAX_RETRIES = 1;
 
 export type SqlErrorType =
   | "SCHEMA_MISMATCH"
-  | "COLUMN_MAPPING"
   | "SYNTAX_ERROR"
-  | "DATASET_ID_MISSING"
-  | "TYPE_CAST"
   | "UNKNOWN";
 
 export interface PipelineLog {
@@ -70,12 +66,13 @@ export function cleanSql(rawSql: string): string {
     .replace(/```sql/gi, "")
     .replace(/```/g, "")
     .trim();
-  // LLM이 SQL 뒤에 붙이는 설명문 제거 (Notes:, Corrected, I replaced 등)
   cleaned = cleaned.replace(/\n\s*(?:Notes?:|Corrected|I |This |The |Here )[\s\S]*/i, "");
   const sqlMatch = cleaned.match(/SELECT[\s\S]*?(?:;|$)/i);
   if (sqlMatch) {
     cleaned = sqlMatch[0].replace(/;$/, "");
   }
+  // COUNT("*") → COUNT(*) 등 잘못 인용된 와일드카드 수정
+  cleaned = cleaned.replace(/\(\s*"\*"\s*\)/g, "(*)");
   return cleaned;
 }
 
@@ -96,12 +93,27 @@ export function validateGeneratedSql(
     message: isSafe ? "SELECT 쿼리 확인" : "허용되지 않는 SQL 구문 감지",
   });
 
+  if (datasetId != null) {
+    const tablePattern = new RegExp(`\\bdataset_${datasetId}\\b`);
+    const hasTable = tablePattern.test(sqlQuery);
+    items.push({
+      key: "dataset_id",
+      label: "테이블 검증",
+      passed: hasTable,
+      message: hasTable
+        ? `dataset_${datasetId} 테이블 참조 확인`
+        : `FROM dataset_${datasetId} 누락`,
+    });
+  }
+
   if (columnNames.length > 0) {
+    const sqlWithoutAliases = sqlQuery.replace(/\bAS\s+"[^"]+"/gi, "");
+    const colRegex = /"([^"]+)"/g;
     const usedColumns: string[] = [];
-    const colRegex = /data->>'\s*([^']+)'/gi;
     let match;
-    while ((match = colRegex.exec(sqlQuery)) !== null) {
-      usedColumns.push(match[1].trim());
+    while ((match = colRegex.exec(sqlWithoutAliases)) !== null) {
+      const col = match[1];
+      if (!col.startsWith("dataset_")) usedColumns.push(col);
     }
 
     if (usedColumns.length > 0) {
@@ -115,27 +127,7 @@ export function validateGeneratedSql(
           ? `사용된 컬럼 ${usedColumns.length}개 모두 유효`
           : `존재하지 않는 컬럼: ${invalidColumns.join(", ")}`,
       });
-    } else {
-      items.push({
-        key: "schema",
-        label: "스키마 검증",
-        passed: true,
-        message: "JSONB 컬럼 접근 없음 (집계 쿼리)",
-      });
     }
-  }
-
-  if (datasetId != null) {
-    const idPattern = new RegExp(`dataset_id\\s*=\\s*${datasetId}\\b`);
-    const hasDatasetId = idPattern.test(sqlQuery);
-    items.push({
-      key: "dataset_id",
-      label: "데이터셋 ID 검증",
-      passed: hasDatasetId,
-      message: hasDatasetId
-        ? `dataset_id = ${datasetId} 조건 포함`
-        : `WHERE dataset_id = ${datasetId} 조건 누락`,
-    });
   }
 
   const overall = items.every(item => item.passed);
@@ -166,29 +158,12 @@ export function classifySqlError(
 ): SqlErrorType {
   const msg = errorMessage.toLowerCase();
 
-  if (/column\s+"[^"]*"\s+does not exist/.test(msg) || /relation\s+"[^"]*"\s+does not exist/.test(msg)) {
-    const colMatch = errorMessage.match(/column\s+"([^"]+)"/i);
-    if (colMatch) {
-      const badCol = colMatch[1];
-      const isAscii = /^[a-zA-Z0-9_]+$/.test(badCol);
-      const hasKoreanCols = columnNames.some(c => /[가-힣]/.test(c));
-      if (isAscii && hasKoreanCols) {
-        return "COLUMN_MAPPING";
-      }
-    }
+  if (/column.*does not exist/.test(msg) || /table.*does not exist/.test(msg) || /not found/.test(msg)) {
     return "SCHEMA_MISMATCH";
   }
 
-  if (/invalid input syntax for type/.test(msg) || /cannot cast/.test(msg)) {
-    return "TYPE_CAST";
-  }
-
-  if (/syntax error at or near/.test(msg)) {
+  if (/syntax error/.test(msg) || /parser error/.test(msg)) {
     return "SYNTAX_ERROR";
-  }
-
-  if (!sqlQuery.toLowerCase().includes("dataset_id")) {
-    return "DATASET_ID_MISSING";
   }
 
   return "UNKNOWN";
@@ -196,23 +171,11 @@ export function classifySqlError(
 
 function classifyFromValidation(
   items: SqlValidationItem[],
-  columnNames: string[],
 ): SqlErrorType {
   const failedKeys = items.filter(i => !i.passed).map(i => i.key);
-
-  if (failedKeys.includes("dataset_id")) return "DATASET_ID_MISSING";
+  if (failedKeys.includes("dataset_id")) return "SCHEMA_MISMATCH";
   if (failedKeys.includes("syntax")) return "SYNTAX_ERROR";
-  if (failedKeys.includes("schema")) {
-    const schemaItem = items.find(i => i.key === "schema" && !i.passed);
-    if (schemaItem) {
-      const mentioned = schemaItem.message;
-      const hasAsciiCol = /[a-zA-Z_]+/.test(mentioned);
-      const hasKoreanCols = columnNames.some(c => /[가-힣]/.test(c));
-      if (hasAsciiCol && hasKoreanCols) return "COLUMN_MAPPING";
-    }
-    return "SCHEMA_MISMATCH";
-  }
-
+  if (failedKeys.includes("schema")) return "SCHEMA_MISMATCH";
   return "UNKNOWN";
 }
 
@@ -228,15 +191,12 @@ function buildErrorSpecificPrompt(
   const basePrompt = `Original SQL: ${originalSql}\nError: ${errorMessage}\n\nDatabase Schema:\n${schema}\n`;
 
   const hints: Record<SqlErrorType, string> = {
-    SCHEMA_MISMATCH: `HINT: 사용 가능한 컬럼 목록: [${columnNames.join(", ")}]\n컬럼은 반드시 data->>'컬럼명' 형태로 접근하세요. 스키마에 없는 컬럼은 사용할 수 없습니다.`,
-    COLUMN_MAPPING: `HINT: 한글 컬럼명을 영문으로 변환하지 마세요! 반드시 원래 한글 컬럼명을 그대로 사용하세요.\n사용 가능한 컬럼: [${columnNames.join(", ")}]\n예시: data->>'${columnNames[0] || "컬럼명"}'`,
-    SYNTAX_ERROR: `HINT: PostgreSQL 문법을 정확히 따르세요. 특히:\n- JSONB 접근: data->>'컬럼명' (따옴표 주의)\n- 괄호 짝 확인\n- 예약어 충돌 시 큰따옴표 사용`,
-    DATASET_ID_MISSING: `HINT: 반드시 WHERE dataset_id = {해당 ID} 조건을 포함하세요. structured_data 테이블의 모든 쿼리에 필수입니다.`,
-    TYPE_CAST: `HINT: JSONB 값은 텍스트이며 빈 문자열이 포함될 수 있습니다. 반드시 CAST(NULLIF(data->>'컬럼명','') AS NUMERIC) 형태로 사용하세요. 날짜는 CAST(NULLIF(...,'') AS DATE).`,
-    UNKNOWN: `HINT: 에러 메시지를 참고하여 SQL을 수정하세요.`,
+    SCHEMA_MISMATCH: `HINT: 사용 가능한 컬럼 목록: [${columnNames.join(", ")}]\n컬럼은 반드시 큰따옴표로 감싸서 "컬럼명" 형태로 접근하세요. 스키마에 없는 컬럼은 사용할 수 없습니다.\n한글 컬럼명을 영어로 번역하지 마세요!`,
+    SYNTAX_ERROR: `HINT: DuckDB SQL 문법을 정확히 따르세요. 한글 컬럼명은 큰따옴표로 감싸세요.`,
+    UNKNOWN: `HINT: 에러 메시지를 참고하여 SQL을 수정하세요.\n사용 가능한 컬럼: [${columnNames.join(", ")}]`,
   };
 
-  return `${basePrompt}\n${hints[errorType]}\n\nRules:\n1. Output ONLY the corrected SQL query\n2. No explanations, no markdown\n3. Ensure valid PostgreSQL\n\nFixed SQL:`;
+  return `${basePrompt}\n${hints[errorType]}\n\nRules:\n1. Output ONLY the corrected SQL query\n2. No explanations, no markdown\n\nFixed SQL:`;
 }
 
 // === LLM 래퍼 ===
@@ -250,10 +210,14 @@ async function callLlm(
   prompt: string,
   systemPrompt: string,
   options: { temperature?: number; maxTokens?: number } = {},
+  ollamaModelOverride?: string,
 ): Promise<string> {
   if (llm === "openrouter") {
+    const model = getOpenRouterModel();
+    console.log(`[Pipeline] LLM 호출: OpenRouter (${model})`);
+    const start = Date.now();
     const completion = await openai.chat.completions.create({
-      model: MODEL,
+      model,
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: prompt },
@@ -261,14 +225,19 @@ async function callLlm(
       temperature: options.temperature ?? 0,
       max_tokens: options.maxTokens ?? 2048,
     });
+    console.log(`[Pipeline] OpenRouter 응답: ${Date.now() - start}ms`);
     return completion.choices[0]?.message?.content || "";
   } else {
+    const model = ollamaModelOverride || OLLAMA_MODEL;
+    console.log(`[Pipeline] LLM 호출: Ollama (${model})`);
+    const start = Date.now();
     const result = await ollamaService.generateWithOllama(
-      OLLAMA_MODEL,
+      model,
       prompt,
       systemPrompt,
       { temperature: options.temperature ?? 0, maxTokens: options.maxTokens ?? 200 },
     );
+    console.log(`[Pipeline] Ollama 응답: ${Date.now() - start}ms`);
     return result.response || "";
   }
 }
@@ -280,7 +249,7 @@ export function buildSqlSystemPrompt(
   dynamicExamples: string,
   datasetId?: number,
 ): string {
-  let systemPrompt = `You are a PostgreSQL expert. Convert natural language questions into valid PostgreSQL queries.
+  return `You are a DuckDB SQL expert. Convert natural language questions into valid DuckDB SQL queries.
 
 ${dynamicSchema}
 
@@ -288,33 +257,12 @@ ${dynamicExamples}
 
 Rules:
 1. Output ONLY the SQL query (no code blocks, no explanation)
-2. Use ONLY 'structured_data' table (never use sales, products)
-3. No JOINs
-4. Use CAST(NULLIF(data->>'col','') AS NUMERIC) for numeric operations (NULLIF handles empty strings)
-5. Use LIMIT for "top", "best", "most" queries
-6. Access JSONB columns via data->>'column_name'
-7. LIKE search: data->>'col' LIKE '%keyword%'
-8. Use exact column names from schema (no translation)`;
-
-  if (datasetId) {
-    systemPrompt += `\n9. REQUIRED: Always include WHERE dataset_id = ${datasetId}`;
-  }
-
-  return systemPrompt;
-}
-
-// === dataset_id 자동 수정 ===
-
-function autoFixDatasetId(sqlQuery: string, datasetId?: number): string {
-  if (!datasetId || !sqlQuery) return sqlQuery;
-  const idRegex = /dataset_id\s*=\s*(?:'[^']*'|"[^"]*"|\d+|[^\s,;)]+)/gi;
-  if (idRegex.test(sqlQuery)) {
-    return sqlQuery.replace(
-      /dataset_id\s*=\s*(?:'[^']*'|"[^"]*"|\d+|[^\s,;)]+)/gi,
-      `dataset_id = ${datasetId}`,
-    );
-  }
-  return sqlQuery;
+2. Use the table name from schema (e.g. dataset_${datasetId || "N"})
+3. Quote column names with double quotes (e.g. "채널", "금액")
+4. Use LIMIT for "top", "best", "most" queries
+5. CRITICAL: Use exact column names from schema AS-IS. NEVER translate, abbreviate, or modify column names in any way.
+6. For numeric aggregation, use functions directly: AVG("금액"), SUM("금액") — no CAST needed
+7. DuckDB syntax: use ILIKE for case-insensitive search, regexp_matches() for regex`;
 }
 
 // === fixSqlWithLLM ===
@@ -327,12 +275,13 @@ async function fixSqlWithLLM(
   columnNames: string[],
   errorType: SqlErrorType,
   preferredLlm: "ollama" | "openrouter",
+  ollamaModelOverride?: string,
 ): Promise<string> {
   const prompt = buildErrorSpecificPrompt(errorType, originalSql, errorMessage, schema, columnNames);
-  const systemPrompt = "You are a SQL expert. Output only valid PostgreSQL queries.";
+  const systemPrompt = "You are a SQL expert. Output only valid DuckDB SQL queries.";
 
   try {
-    const raw = await callLlm(preferredLlm, prompt, systemPrompt, { temperature: 0 });
+    const raw = await callLlm(preferredLlm, prompt, systemPrompt, { temperature: 0 }, ollamaModelOverride);
     return cleanSql(raw);
   } catch (err) {
     console.error(`[Pipeline] fixSqlWithLLM (${preferredLlm}) 실패:`, err);
@@ -364,18 +313,21 @@ export async function executeSqlPipeline(params: PipelineParams): Promise<Pipeli
   // === 1단계: SQL 생성 ===
   onEvent?.("step", { step: "generating_sql", label: "SQL 생성 중..." });
   const primaryLlm = getPrimaryLlm();
+  console.log(`[Pipeline] === 1단계: SQL 생성 (${primaryLlm}) ===`);
   const genStart = Date.now();
 
   let generatedSql = "";
   try {
-    const raw = await callLlm(primaryLlm, userQuestion, systemPrompt, { temperature: 0 });
+    const enhancedPrompt = columnNames.length > 0
+      ? `[사용 가능한 컬럼: ${columnNames.join(', ')}]\n${userQuestion}`
+      : userQuestion;
+    const raw = await callLlm(primaryLlm, enhancedPrompt, systemPrompt, { temperature: 0 });
     generatedSql = cleanSql(raw);
   } catch (err) {
     console.error(`[Pipeline] 1차 생성 (${primaryLlm}) 실패:`, err);
   }
 
   pipelineLog.primaryLatencyMs = Date.now() - genStart;
-  generatedSql = autoFixDatasetId(generatedSql, datasetId);
   pipelineLog.primarySql = generatedSql;
 
   if (!generatedSql || !generatedSql.toLowerCase().startsWith("select")) {
@@ -403,7 +355,7 @@ export async function executeSqlPipeline(params: PipelineParams): Promise<Pipeli
 
   // === 3단계: 검증 실패 시 오류 분류 + fallback 재생성 ===
   if (!preValidation.overall) {
-    const errorType = classifyFromValidation(preValidation.items, columnNames);
+    const errorType = classifyFromValidation(preValidation.items);
     pipelineLog.errorClassification = errorType;
 
     const errorMsg = preValidation.items
@@ -411,9 +363,9 @@ export async function executeSqlPipeline(params: PipelineParams): Promise<Pipeli
       .map(i => i.message)
       .join("; ");
 
-    // 3-1: 로컬 LLM으로 맞춤 프롬프트 재생성 시도
     pipelineLog.fallbackLlm = "ollama";
     const fallbackStart = Date.now();
+    console.log(`[Pipeline] === 3단계-1: 검증 실패 복구 (Ollama) === 오류: ${errorType}`);
 
     const localFixedSql = await fixSqlWithLLM(
       generatedSql, errorMsg, userQuestion, dynamicSchema,
@@ -421,27 +373,41 @@ export async function executeSqlPipeline(params: PipelineParams): Promise<Pipeli
     );
 
     if (localFixedSql && localFixedSql !== generatedSql) {
-      generatedSql = autoFixDatasetId(localFixedSql, datasetId);
+      generatedSql = localFixedSql;
       preValidation = validateGeneratedSql(generatedSql, columnNames, datasetId);
       onEvent?.("sql", { sql: generatedSql });
       onEvent?.("validation", preValidation);
     }
 
-    // 3-2: 로컬 재생성 후에도 검증 실패 시, OpenRouter 폴백
-    if (!preValidation.overall && process.env.AI_INTEGRATIONS_OPENROUTER_API_KEY) {
-      console.log("[Pipeline] 로컬 LLM 복구 실패 → OpenRouter 폴백");
-      pipelineLog.fallbackLlm = "openrouter";
+    if (!preValidation.overall) {
+      const fbConfig = getFallbackConfig();
 
-      const openrouterFixedSql = await fixSqlWithLLM(
-        generatedSql, errorMsg, userQuestion, dynamicSchema,
-        columnNames, errorType, "openrouter",
-      );
-
-      if (openrouterFixedSql && openrouterFixedSql !== generatedSql) {
-        generatedSql = autoFixDatasetId(openrouterFixedSql, datasetId);
-        preValidation = validateGeneratedSql(generatedSql, columnNames, datasetId);
-        onEvent?.("sql", { sql: generatedSql });
-        onEvent?.("validation", preValidation);
+      if (fbConfig.type === "local" && fbConfig.localModel) {
+        console.log(`[Pipeline] === 3단계-2: 로컬 폴백 (${fbConfig.localModel}) ===`);
+        pipelineLog.fallbackLlm = "ollama";
+        const localFbSql = await fixSqlWithLLM(
+          generatedSql, errorMsg, userQuestion, dynamicSchema,
+          columnNames, errorType, "ollama", fbConfig.localModel,
+        );
+        if (localFbSql && localFbSql !== generatedSql) {
+          generatedSql = localFbSql;
+          preValidation = validateGeneratedSql(generatedSql, columnNames, datasetId);
+          onEvent?.("sql", { sql: generatedSql });
+          onEvent?.("validation", preValidation);
+        }
+      } else if (fbConfig.type === "external" && process.env.AI_INTEGRATIONS_OPENROUTER_API_KEY) {
+        console.log(`[Pipeline] === 3단계-2: OpenRouter 폴백 ===`);
+        pipelineLog.fallbackLlm = "openrouter";
+        const openrouterFixedSql = await fixSqlWithLLM(
+          generatedSql, errorMsg, userQuestion, dynamicSchema,
+          columnNames, errorType, "openrouter",
+        );
+        if (openrouterFixedSql && openrouterFixedSql !== generatedSql) {
+          generatedSql = openrouterFixedSql;
+          preValidation = validateGeneratedSql(generatedSql, columnNames, datasetId);
+          onEvent?.("sql", { sql: generatedSql });
+          onEvent?.("validation", preValidation);
+        }
       }
     }
 
@@ -452,7 +418,9 @@ export async function executeSqlPipeline(params: PipelineParams): Promise<Pipeli
     }
   }
 
-  // === 4단계: SQL 실행 + Self-Correction (최대 1회) ===
+  // === 4단계: DuckDB SQL 실행 + Self-Correction (최대 1회) ===
+  console.log(`[Pipeline] === 4단계: SQL 실행 ===\n  SQL: ${generatedSql}`);
+  onEvent?.("sql", { sql: generatedSql });
   onEvent?.("step", { step: "executing_sql", label: "쿼리 실행 중..." });
 
   let queryResult: any[] = [];
@@ -460,8 +428,7 @@ export async function executeSqlPipeline(params: PipelineParams): Promise<Pipeli
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
-      const result = await db.execute(sql.raw(generatedSql));
-      queryResult = result.rows;
+      queryResult = await duckdb.executeQuery(generatedSql);
       lastError = null;
       break;
     } catch (dbError: any) {
@@ -488,7 +455,7 @@ export async function executeSqlPipeline(params: PipelineParams): Promise<Pipeli
         });
 
         if (fixedSql && fixedSql !== generatedSql) {
-          generatedSql = autoFixDatasetId(fixedSql, datasetId);
+          generatedSql = fixedSql;
           preValidation = validateGeneratedSql(generatedSql, columnNames, datasetId);
           onEvent?.("sql", { sql: generatedSql });
           onEvent?.("validation", preValidation);
@@ -501,6 +468,7 @@ export async function executeSqlPipeline(params: PipelineParams): Promise<Pipeli
   pipelineLog.finalSql = generatedSql;
   pipelineLog.success = lastError === null;
   pipelineLog.totalLatencyMs = Date.now() - totalStart;
+  console.log(`[Pipeline] === 완료 === 성공: ${pipelineLog.success}, 소요: ${pipelineLog.totalLatencyMs}ms, 폴백: ${pipelineLog.fallbackUsed ? pipelineLog.fallbackLlm : '없음'}, 자기교정: ${pipelineLog.selfCorrectionAttempts}회`);
 
   const validation = addExecutionResult(preValidation, !lastError, lastError || undefined);
 

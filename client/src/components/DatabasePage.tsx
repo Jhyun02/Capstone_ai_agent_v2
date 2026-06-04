@@ -92,10 +92,10 @@ function getScoreColor(score: number) {
   return "text-red-600";
 }
 
-function getScoreBgVariant(score: number): "default" | "secondary" | "destructive" {
-  if (score >= 80) return "default";
-  if (score >= 60) return "secondary";
-  return "destructive";
+function getScoreBadgeClass(score: number) {
+  if (score >= 80) return "bg-green-500/15 text-green-700 border-green-500/30";
+  if (score >= 60) return "bg-yellow-500/15 text-yellow-700 border-yellow-500/30";
+  return "bg-red-500/15 text-red-700 border-red-500/30";
 }
 
 function QualityOverview({ datasetId }: { datasetId: number }) {
@@ -155,9 +155,9 @@ function QualityScoreBadge({ datasetId }: { datasetId: number }) {
   if (!metrics) return null;
 
   return (
-    <Badge variant={getScoreBgVariant(metrics.overallScore)} className="text-[10px] px-1.5">
+    <span className={`inline-flex items-center text-xs font-semibold px-2 py-0.5 rounded-md border ${getScoreBadgeClass(metrics.overallScore)}`}>
       {metrics.overallScore}점
-    </Badge>
+    </span>
   );
 }
 

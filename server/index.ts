@@ -2,6 +2,7 @@ import express, { type Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createServer } from "http";
+import { migrateFromPostgres } from "./duckdb-service";
 
 const app = express();
 const httpServer = createServer(app);
@@ -60,6 +61,9 @@ app.use((req, res, next) => {
 });
 
 (async () => {
+  await migrateFromPostgres().catch(err =>
+    console.error("[DuckDB] 마이그레이션 실패:", err),
+  );
   await registerRoutes(httpServer, app);
 
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {

@@ -6,7 +6,8 @@
  */
 
 import { db } from "./db";
-import { sql, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
+import * as duckdb from "./duckdb-service";
 import {
   datasets,
   datasetQualityMetrics,
@@ -16,23 +17,17 @@ import {
   type ProvenanceInfo,
 } from "@shared/schema";
 
-// 스키마 캐시 무효화 콜백 (routes.ts에서 등록)
 let invalidateSchemaCache: ((datasetId: string) => void) | null = null;
 
 export function setSchemaCacheInvalidator(fn: (datasetId: string) => void) {
   invalidateSchemaCache = fn;
 }
 
-// === 가중치 상수 ===
 const WEIGHT_COMPLETENESS = 0.4;
 const WEIGHT_CONSISTENCY = 0.25;
 const WEIGHT_VALIDITY = 0.25;
 const WEIGHT_TIMELINESS = 0.1;
 
-/**
- * 데이터셋의 품질 메트릭을 계산하고 DB에 저장한다.
- * 기존 quality-report 엔드포인트의 SQL 집계 로직을 재활용.
- */
 export async function computeQualityMetrics(datasetId: number): Promise<void> {
   const dataset = await db
     .select()
@@ -47,91 +42,80 @@ export async function computeQualityMetrics(datasetId: number): Promise<void> {
   const columnInfo: ColumnInfo[] = JSON.parse(ds.columnInfo);
   if (columnInfo.length === 0) return;
 
+  const srcTable = `"dataset_${datasetId}"`;
   const useSampling = ds.rowCount > 10000;
   const sampleCte = useSampling
-    ? `WITH sampled AS (SELECT * FROM structured_data WHERE dataset_id = ${datasetId} ORDER BY RANDOM() LIMIT 10000)`
-    : `WITH sampled AS (SELECT * FROM structured_data WHERE dataset_id = ${datasetId})`;
+    ? `WITH sampled AS (SELECT * FROM ${srcTable} USING SAMPLE 10000)`
+    : `WITH sampled AS (SELECT * FROM ${srcTable})`;
   const tableName = "sampled";
 
-  // 메인 집계 쿼리 동적 생성 (routes.ts quality-report 로직 재활용)
   const selectParts: string[] = [`COUNT(*) AS total_count`];
 
   for (const col of columnInfo) {
-    const colKey = col.name.replace(/'/g, "''");
-    const colAlias = col.name.replace(/[^a-zA-Z0-9_\uAC00-\uD7A3]/g, "_");
+    const q = `"${col.name}"`;
+    const colAlias = col.name.replace(/[^a-zA-Z0-9_가-힣]/g, "_");
 
-    // null/빈값 카운트
     selectParts.push(
-      `SUM(CASE WHEN data->>'${colKey}' IS NULL OR TRIM(data->>'${colKey}') = '' THEN 1 ELSE 0 END) AS "${colAlias}_null"`,
+      `SUM(CASE WHEN ${q} IS NULL OR CAST(${q} AS VARCHAR) = '' THEN 1 ELSE 0 END) AS "${colAlias}_null"`,
     );
-    // 고유값 수
     selectParts.push(
-      `COUNT(DISTINCT data->>'${colKey}') AS "${colAlias}_unique"`,
+      `COUNT(DISTINCT ${q}) AS "${colAlias}_unique"`,
     );
 
     if (col.type === "number") {
       selectParts.push(
-        `SUM(CASE WHEN data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND data->>'${colKey}' ~ '^-?[0-9,]+\\.?[0-9]*$' THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`,
+        `SUM(CASE WHEN TRY_CAST(${q} AS DOUBLE) IS NOT NULL THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`,
       );
-      const numFilter = `data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND REGEXP_REPLACE(TRIM(data->>'${colKey}'), ',', '', 'g') ~ '^-?[0-9]+\\.?[0-9]*$'`;
-      const numCast = `CAST(REGEXP_REPLACE(TRIM(data->>'${colKey}'), ',', '', 'g') AS DOUBLE PRECISION)`;
-      selectParts.push(
-        `AVG(CASE WHEN ${numFilter} THEN ${numCast} END) AS "${colAlias}_mean"`,
-      );
-      selectParts.push(
-        `STDDEV(CASE WHEN ${numFilter} THEN ${numCast} END) AS "${colAlias}_stddev"`,
-      );
+      selectParts.push(`AVG(TRY_CAST(${q} AS DOUBLE)) AS "${colAlias}_mean"`);
+      selectParts.push(`STDDEV(TRY_CAST(${q} AS DOUBLE)) AS "${colAlias}_stddev"`);
     } else if (col.type === "date") {
       selectParts.push(
-        `SUM(CASE WHEN data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND data->>'${colKey}' ~ '^\\d{4}[-/]\\d{2}[-/]\\d{2}' THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`,
+        `SUM(CASE WHEN TRY_CAST(${q} AS DATE) IS NOT NULL THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`,
       );
-      selectParts.push(`MAX(data->>'${colKey}') AS "${colAlias}_max_date"`);
+      selectParts.push(`MAX(CAST(${q} AS VARCHAR)) AS "${colAlias}_max_date"`);
     } else if (col.type === "boolean") {
       selectParts.push(
-        `SUM(CASE WHEN data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND LOWER(TRIM(data->>'${colKey}')) IN ('true','false','yes','no','1','0','y','n','예','아니오') THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`,
+        `SUM(CASE WHEN LOWER(CAST(${q} AS VARCHAR)) IN ('true','false','yes','no','1','0','y','n','예','아니오') THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`,
       );
     }
   }
 
   const mainQuery = `${sampleCte} SELECT ${selectParts.join(", ")} FROM ${tableName}`;
-  const mainResult = await db.execute(sql.raw(mainQuery));
-  const stats = (mainResult as any).rows[0];
-  const totalCount = parseInt(stats.total_count);
+  const mainRows = await duckdb.executeQuery(mainQuery);
+  const stats = mainRows[0] as Record<string, any>;
+  const totalCount = Number(stats.total_count);
 
   if (totalCount === 0) return;
 
-  // 숫자 컬럼 이상치 카운트
   const outlierCounts: Record<string, number> = {};
   const numCols = columnInfo.filter((c) => c.type === "number");
   for (const col of numCols) {
-    const colAlias = col.name.replace(/[^a-zA-Z0-9_\uAC00-\uD7A3]/g, "_");
-    const mean = parseFloat(stats[`${colAlias}_mean`]);
-    const stddev = parseFloat(stats[`${colAlias}_stddev`]);
+    const colAlias = col.name.replace(/[^a-zA-Z0-9_가-힣]/g, "_");
+    const mean = Number(stats[`${colAlias}_mean`]);
+    const stddev = Number(stats[`${colAlias}_stddev`]);
     if (!isNaN(mean) && !isNaN(stddev) && stddev > 0) {
-      const colKey = col.name.replace(/'/g, "''");
-      const outlierQuery = `${sampleCte} SELECT COUNT(*) AS cnt FROM ${tableName} WHERE data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND data->>'${colKey}' ~ '^-?[0-9,]+\\.?[0-9]*$' AND ABS(CAST(REGEXP_REPLACE(TRIM(data->>'${colKey}'), ',', '', 'g') AS DOUBLE PRECISION) - ${mean}) > 3 * ${stddev}`;
-      const outlierResult = await db.execute(sql.raw(outlierQuery));
-      outlierCounts[col.name] = parseInt((outlierResult as any).rows[0].cnt);
+      const q = `"${col.name}"`;
+      const outlierQuery = `${sampleCte} SELECT COUNT(*) AS cnt FROM ${tableName} WHERE TRY_CAST(${q} AS DOUBLE) IS NOT NULL AND ABS(TRY_CAST(${q} AS DOUBLE) - ${mean}) > 3 * ${stddev}`;
+      const outlierRows = await duckdb.executeQuery(outlierQuery);
+      outlierCounts[col.name] = Number(outlierRows[0]?.cnt ?? 0);
     } else {
       outlierCounts[col.name] = 0;
     }
   }
 
-  // 컬럼별 메트릭 계산
   const columnMetrics: DcatColumnMetric[] = columnInfo.map((col) => {
-    const colAlias = col.name.replace(/[^a-zA-Z0-9_\uAC00-\uD7A3]/g, "_");
-    const nullCount = parseInt(stats[`${colAlias}_null`]) || 0;
+    const colAlias = col.name.replace(/[^a-zA-Z0-9_가-힣]/g, "_");
+    const nullCount = Number(stats[`${colAlias}_null`]) || 0;
     const nonNullCount = totalCount - nullCount;
     const completeness = totalCount > 0 ? Math.round((nonNullCount / totalCount) * 100) : 0;
     const nullRatio = totalCount > 0 ? nullCount / totalCount : 0;
 
     let typeConsistency = 100;
     if (col.type !== "text" && nonNullCount > 0) {
-      const typeMatch = parseInt(stats[`${colAlias}_type_match`]) || 0;
+      const typeMatch = Number(stats[`${colAlias}_type_match`]) || 0;
       typeConsistency = Math.round((typeMatch / nonNullCount) * 100);
     }
 
-    // 유효성: 타입 일치율 + 이상치 비율 기반
     let validity = typeConsistency;
     if (col.type === "number" && nonNullCount > 0) {
       const outliers = outlierCounts[col.name] || 0;
@@ -139,7 +123,6 @@ export async function computeQualityMetrics(datasetId: number): Promise<void> {
       validity = Math.max(0, typeConsistency - outlierPenalty);
     }
 
-    // 컬럼별 경고 생성
     const warnings: string[] = [];
     if (nullRatio > 0.2) {
       warnings.push(`null ${Math.round(nullRatio * 100)}% → COALESCE 사용 권장`);
@@ -163,30 +146,30 @@ export async function computeQualityMetrics(datasetId: number): Promise<void> {
     };
   });
 
-  // 차원별 종합 점수 계산
   const avgCompleteness = columnMetrics.reduce((s, c) => s + c.completeness, 0) / columnMetrics.length;
   const avgConsistency = columnMetrics.reduce((s, c) => s + c.typeConsistency, 0) / columnMetrics.length;
   const avgValidity = columnMetrics.reduce((s, c) => s + c.validity, 0) / columnMetrics.length;
 
-  // 적시성: 날짜 컬럼의 최신 날짜와 현재의 차이 기반
   let timeliness: number | null = null;
   const dateCols = columnInfo.filter((c) => c.type === "date");
   if (dateCols.length > 0) {
     let maxTimeliness = 0;
     for (const col of dateCols) {
-      const colAlias = col.name.replace(/[^a-zA-Z0-9_\uAC00-\uD7A3]/g, "_");
+      const colAlias = col.name.replace(/[^a-zA-Z0-9_가-힣]/g, "_");
       const maxDate = stats[`${colAlias}_max_date`];
       if (maxDate) {
-        const daysDiff = (Date.now() - new Date(maxDate).getTime()) / (1000 * 60 * 60 * 24);
-        // 30일 이내 = 100, 365일 이상 = 0, 선형 감소
-        const score = Math.max(0, Math.min(100, Math.round(100 - (daysDiff / 365) * 100)));
-        maxTimeliness = Math.max(maxTimeliness, score);
+        const parsed = new Date(String(maxDate).replace(/오전/g, "AM").replace(/오후/g, "PM"));
+        const ts = parsed.getTime();
+        if (!isNaN(ts)) {
+          const daysDiff = (Date.now() - ts) / (1000 * 60 * 60 * 24);
+          const score = Math.max(0, Math.min(100, Math.round(100 - (daysDiff / 365) * 100)));
+          maxTimeliness = Math.max(maxTimeliness, score);
+        }
       }
     }
     timeliness = maxTimeliness;
   }
 
-  // 종합 점수 (가중 평균)
   let overallScore: number;
   if (timeliness !== null) {
     overallScore = Math.round(
@@ -196,7 +179,6 @@ export async function computeQualityMetrics(datasetId: number): Promise<void> {
       timeliness * WEIGHT_TIMELINESS,
     );
   } else {
-    // 적시성 없으면 나머지 가중치 재분배 (4:2.5:2.5 → 비율 유지)
     const totalWeight = WEIGHT_COMPLETENESS + WEIGHT_CONSISTENCY + WEIGHT_VALIDITY;
     overallScore = Math.round(
       avgCompleteness * (WEIGHT_COMPLETENESS / totalWeight) +
@@ -205,15 +187,11 @@ export async function computeQualityMetrics(datasetId: number): Promise<void> {
     );
   }
 
-  // 경고 요약 생성
   const qualityWarnings = generateQualityWarnings(columnMetrics, overallScore);
-
-  // DCAT 3.0 DQV JSON-LD 메타데이터 생성
   const dcatMetadata = buildDcatMetadata(
     avgCompleteness, avgConsistency, avgValidity, timeliness, overallScore,
   );
 
-  // DB에 UPSERT
   const existing = await db
     .select()
     .from(datasetQualityMetrics)
@@ -242,7 +220,6 @@ export async function computeQualityMetrics(datasetId: number): Promise<void> {
     await db.insert(datasetQualityMetrics).values(values);
   }
 
-  // 스키마 캐시 무효화
   if (invalidateSchemaCache) {
     invalidateSchemaCache(String(datasetId));
   }
@@ -250,9 +227,6 @@ export async function computeQualityMetrics(datasetId: number): Promise<void> {
   console.log(`[DQV] 데이터셋 ${datasetId} 품질 분석 완료: 종합 ${overallScore}점`);
 }
 
-/**
- * 컬럼별 경고를 LLM 프롬프트용 문자열로 생성
- */
 function generateQualityWarnings(
   columnMetrics: DcatColumnMetric[],
   overallScore: number,
@@ -272,9 +246,6 @@ function generateQualityWarnings(
   return lines.join("\n");
 }
 
-/**
- * DCAT 3.0 DQV 호환 JSON-LD 메타데이터 생성
- */
 function buildDcatMetadata(
   completeness: number,
   consistency: number,
@@ -304,9 +275,6 @@ function buildDcatMetadata(
   return metadata;
 }
 
-/**
- * DB에서 품질 경고 문자열 조회 (LLM 프롬프트 주입용)
- */
 export async function getQualityContext(datasetId: number): Promise<string | null> {
   const result = await db
     .select({ qualityWarnings: datasetQualityMetrics.qualityWarnings })
@@ -317,9 +285,6 @@ export async function getQualityContext(datasetId: number): Promise<string | nul
   return result.length > 0 ? result[0].qualityWarnings : null;
 }
 
-/**
- * 출처 각주 정보 생성
- */
 export async function getProvenanceInfo(datasetId: number): Promise<ProvenanceInfo | null> {
   const result = await db
     .select()
@@ -333,7 +298,6 @@ export async function getProvenanceInfo(datasetId: number): Promise<ProvenanceIn
   const ds = result[0].datasets;
   const qm = result[0].dataset_quality_metrics;
 
-  // 품질 메트릭에서 경고 추출
   const warnings: string[] = [];
   if (qm?.columnMetrics) {
     const metrics = qm.columnMetrics as DcatColumnMetric[];

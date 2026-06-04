@@ -19,5 +19,11 @@ server/public/
 # Vite
 vite.config.ts.*
 
+# DuckDB 데이터
+data/
+
+# 로그
+logs/
+
 # 기타
 *.tar.gz

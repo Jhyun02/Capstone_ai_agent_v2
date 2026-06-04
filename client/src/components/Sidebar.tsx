@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Plus, MessageSquare, Trash2, Edit3, Upload, Database, Moon, Sun, X, ChevronLeft, ChevronRight } from "lucide-react";
+import { Plus, MessageSquare, Trash2, Edit3, Upload, Moon, Sun, X, ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { BeeIcon } from "@/components/BeeIcon";
 
 export interface Conversation {
   id: string;
@@ -76,7 +77,7 @@ export function Sidebar({
       
       <div className={`
         fixed lg:static inset-y-0 left-0 z-50
-        ${sidebarWidth} h-screen bg-card border-r border-border flex flex-col
+        ${sidebarWidth} h-dvh bg-card border-r border-border flex flex-col
         transform transition-all duration-300 ease-in-out
         ${isOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'}
       `}>
@@ -85,17 +86,17 @@ export function Sidebar({
             {isCollapsed ? (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <div className="p-2">
-                    <Database className="w-6 h-6 text-primary" />
+                  <div className="p-1">
+                    <BeeIcon size={28} />
                   </div>
                 </TooltipTrigger>
-                <TooltipContent side="right">SQL 어시스턴트</TooltipContent>
+                <TooltipContent side="right">쿼비</TooltipContent>
               </Tooltip>
             ) : (
               <>
                 <div className="flex items-center gap-2">
-                  <Database className="w-6 h-6 text-primary" />
-                  <h1 className="text-lg font-bold text-foreground">SQL 어시스턴트</h1>
+                  <BeeIcon size={28} />
+                  <h1 className="text-lg font-bold text-foreground">쿼비</h1>
                 </div>
                 <Button
                   variant="ghost"

@@ -68,10 +68,20 @@ function analyzeDataForChart(data: any[]): {
     return { labelKey: null, valueKeys: [], canChart: false, suggestedType: "table" };
   }
 
-  const labelKey = textColumns.length > 0 ? textColumns[0] : null;
-  
+  let labelKey: string | null = textColumns.length > 0 ? textColumns[0] : null;
+  let valueKeys = numericColumns;
+
+  if (!labelKey && numericColumns.length >= 2) {
+    const firstCol = numericColumns[0];
+    const uniqueValues = new Set(data.map(row => row[firstCol]));
+    if (uniqueValues.size === data.length || uniqueValues.size >= data.length * 0.8) {
+      labelKey = firstCol;
+      valueKeys = numericColumns.slice(1);
+    }
+  }
+
   let suggestedType: ChartType = "bar";
-  if (data.length <= 6 && numericColumns.length === 1) {
+  if (data.length <= 6 && valueKeys.length === 1) {
     suggestedType = "pie";
   } else if (data.length > 10) {
     suggestedType = "line";
@@ -79,8 +89,8 @@ function analyzeDataForChart(data: any[]): {
 
   return {
     labelKey,
-    valueKeys: numericColumns.slice(0, 3),
-    canChart: true,
+    valueKeys: valueKeys.slice(0, 3),
+    canChart: valueKeys.length > 0,
     suggestedType,
   };
 }

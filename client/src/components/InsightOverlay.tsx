@@ -52,9 +52,9 @@ export function InsightOverlay({
             <div className="flex flex-col items-center justify-center py-12 gap-4">
               <Loader2 className="w-8 h-8 animate-spin text-primary" />
               <div className="text-center space-y-1">
-                <p className="text-sm font-medium text-foreground">두 모델 분석 중...</p>
+                <p className="text-sm font-medium text-foreground">인사이트 생성 중...</p>
                 <p className="text-xs text-muted-foreground">
-                  약 20초 소요 예정 · {elapsedSeconds}초 경과
+                  {elapsedSeconds}초 경과
                 </p>
               </div>
             </div>

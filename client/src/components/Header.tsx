@@ -11,10 +11,10 @@ export function Header() {
           </div>
           <div className="flex flex-col">
             <span className="font-display font-bold text-lg leading-tight text-foreground">
-              SQL 챗봇
+              쿼비
             </span>
             <span className="text-[10px] font-medium text-muted-foreground uppercase tracking-wider flex items-center gap-1">
-              데이터 어시스턴트 <Zap className="w-3 h-3 text-yellow-500 fill-yellow-500" />
+              쿼리 비서 <Zap className="w-3 h-3 text-yellow-500 fill-yellow-500" />
             </span>
           </div>
         </div>

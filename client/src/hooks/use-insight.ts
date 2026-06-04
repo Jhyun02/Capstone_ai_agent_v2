@@ -7,6 +7,8 @@ interface UseInsightParams {
   usedAnalyzableColumnsList: string[];
   enabled: boolean;
   reliabilityWarning?: string | null;
+  savedResult?: string | null;
+  onResult?: (result: string) => void;
 }
 
 export function useInsight({
@@ -14,12 +16,18 @@ export function useInsight({
   usedAnalyzableColumnsList,
   enabled,
   reliabilityWarning,
+  savedResult,
+  onResult,
 }: UseInsightParams) {
   const [isLoading, setIsLoading] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [result, setResult] = useState<string | null>(null);
+  const [result, setResult] = useState<string | null>(savedResult ?? null);
   const [isOpen, setIsOpen] = useState(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    setResult(savedResult ?? null);
+  }, [savedResult]);
 
   useEffect(() => {
     if (isLoading) {
@@ -37,6 +45,10 @@ export function useInsight({
   }, [isLoading]);
 
   const close = useCallback(() => setIsOpen(false), []);
+
+  const open = useCallback(() => {
+    if (result) setIsOpen(true);
+  }, [result]);
 
   const requestInsight = useCallback(async () => {
     if (!enabled || isLoading) return;
@@ -67,12 +79,13 @@ export function useInsight({
 
       const data = await res.json();
       setResult(data.insight);
+      onResult?.(data.insight);
     } catch (err: any) {
       setResult(`오류가 발생했습니다: ${err.message || "알 수 없는 오류"}`);
     } finally {
       setIsLoading(false);
     }
-  }, [enabled, isLoading, messages, usedAnalyzableColumnsList, reliabilityWarning]);
+  }, [enabled, isLoading, messages, usedAnalyzableColumnsList, reliabilityWarning, onResult]);
 
   return {
     isLoading,
@@ -80,6 +93,7 @@ export function useInsight({
     result,
     isOpen,
     close,
+    open,
     requestInsight,
   };
 }

@@ -4,12 +4,11 @@ import { storage } from "./storage";
 import { api, insightInputSchema } from "@shared/routes";
 import { z } from "zod";
 import { db } from "./db";
-import { sql, eq, desc } from "drizzle-orm";
+import { eq, desc } from "drizzle-orm";
 import multer from "multer";
 import Papa from "papaparse";
 import {
   datasets,
-  structuredData,
   unstructuredData,
   datasetQualityMetrics,
   type ColumnInfo,
@@ -21,7 +20,8 @@ import {
 import * as ollamaService from "./ollama-service";
 import * as qualityService from "./quality-service";
 import { executeSqlPipeline } from "./sql-pipeline";
-import { generateTextPrimary } from "./services/ai";
+import { generateTextPrimary, getOpenRouterModel, OPENROUTER_FREE_MODELS, getFallbackConfig, setFallbackConfig } from "./services/ai";
+import * as duckdb from "./duckdb-service";
 
 // buildDynamicSchema 캐시 (datasetId 기준, TTL 1분)
 const schemaCache = new Map<string, { schema: string; examples: string; columnNames: string[]; cachedAt: number }>();
@@ -77,12 +77,24 @@ function inferColumnType(
 
 function analyzeColumns(headers: string[], rows: any[]): ColumnInfo[] {
   return headers.map((header) => {
-    const values = rows.slice(0, 100).map((row) => String(row[header] || ""));
+    const values = rows.slice(0, 200).map((row) => String(row[header] ?? ""));
+    const type = inferColumnType(values);
+    const nonEmpty = values.filter((v) => v.trim() !== "");
+
+    let uniqueValues: string[] | undefined;
+    if (type === "text" && nonEmpty.length >= 10) {
+      const uniqueSet = new Set(nonEmpty.map((v) => v.trim()));
+      if (uniqueSet.size <= 20) {
+        uniqueValues = Array.from(uniqueSet).sort();
+      }
+    }
+
     return {
       name: header,
-      type: inferColumnType(values),
+      type,
       nullable: values.some((v) => !v || v.trim() === ""),
       sampleValues: values.slice(0, 3).filter((v) => v.trim() !== ""),
+      ...(uniqueValues ? { uniqueValues } : {}),
     };
   });
 }
@@ -112,10 +124,11 @@ async function buildDynamicSchema(targetDatasetId?: number): Promise<{ schema: s
           const columns: ColumnInfo[] = JSON.parse(dataset.columnInfo);
           columnNames = columns.map(c => c.name);
           const datasetName = dataset.name;
+          const tableName = `dataset_${dataset.id}`;
 
-          // PostgreSQL storage
-          schema += `\n=== 데이터셋 정보 (ID: ${dataset.id}) ===\n`;
+          schema += `\n=== 데이터셋 정보 ===\n`;
           schema += `이름: ${dataset.name}\n`;
+          schema += `테이블: ${tableName}\n`;
           schema += `설명: ${dataset.description || dataset.fileName}\n`;
           schema += "| 컬럼명 | 타입 |\n";
           schema += "|--------|------|\n";
@@ -128,40 +141,39 @@ async function buildDynamicSchema(targetDatasetId?: number): Promise<{ schema: s
                   ? "TIMESTAMP"
                   : col.type === "boolean"
                     ? "BOOLEAN"
-                    : "TEXT";
+                    : "VARCHAR";
             schema += `| ${col.name} | ${sqlType} |\n`;
           }
 
-          // [핵심] 현재 데이터셋에 맞춤화된 Few-Shot 예시 생성
           examples += `\n=== 올바른 쿼리 작성 예시 (참고용) ===\n`;
           examples += `Q: "${datasetName}의 전체 데이터 수"\n`;
-          examples += `A: SELECT COUNT(*) FROM structured_data WHERE dataset_id = ${dataset.id}\n\n`;
+          examples += `A: SELECT COUNT(*) FROM ${tableName}\n\n`;
 
           const textCol = columns.find(c => c.type === 'text')?.name;
           if (textCol) {
             examples += `Q: "${datasetName}에서 ${textCol} 컬럼에 '검색어'가 포함된 데이터"\n`;
-            examples += `A: SELECT * FROM structured_data WHERE dataset_id = ${dataset.id} AND data->>'${textCol}' LIKE '%검색어%'\n\n`;
+            examples += `A: SELECT * FROM ${tableName} WHERE "${textCol}" ILIKE '%검색어%'\n\n`;
           }
 
           const numCol = columns.find(c => c.type === 'number')?.name;
           if (numCol) {
             examples += `Q: "${datasetName}의 ${numCol} 평균"\n`;
-            examples += `A: SELECT AVG(CAST(NULLIF(data->>'${numCol}', '') AS NUMERIC)) FROM structured_data WHERE dataset_id = ${dataset.id}\n\n`;
+            examples += `A: SELECT AVG("${numCol}") FROM ${tableName}\n\n`;
           }
 
           const groupCol = columns.find(c => c.type === 'text' && c !== columns.find(cc => cc.name === textCol))?.name || textCol;
           if (numCol && groupCol) {
             examples += `Q: "${datasetName}에서 ${groupCol}별 ${numCol} 평균"\n`;
-            examples += `A: SELECT data->>'${groupCol}' AS ${groupCol}, AVG(CAST(NULLIF(data->>'${numCol}', '') AS NUMERIC)) AS avg_${numCol} FROM structured_data WHERE dataset_id = ${dataset.id} GROUP BY data->>'${groupCol}'\n\n`;
+            examples += `A: SELECT "${groupCol}", AVG("${numCol}") AS "평균_${numCol}" FROM ${tableName} GROUP BY "${groupCol}"\n\n`;
           }
 
           schema += `\n[쿼리 작성 규칙]\n`;
-          schema += `1. 테이블: structured_data\n`;
-          schema += `2. 필수 조건: WHERE dataset_id = ${dataset.id} (주의: 데이터셋 이름 '${dataset.name}'이 아닌 숫자 ID ${dataset.id}를 사용해야 함)\n`;
-          schema += `3. 컬럼 접근: data->>'컬럼명' (예: data->>'${columns[0]?.name || "column"}')\n`;
-          schema += `4. 형변환: 숫자 비교 시 CAST(NULLIF(data->>'컬럼명', '') AS NUMERIC) 형태 필수. 빈 문자열 대비 NULLIF의 두 번째 인자는 반드시 ''(빈 문자열)을 사용할 것 (0이 아님). 날짜는 CAST(data->>'컬럼명' AS DATE)\n`;
+          schema += `1. 테이블: ${tableName}\n`;
+          schema += `2. 컬럼 접근: 큰따옴표로 감싸기 (예: "${columns[0]?.name || "컬럼"}")\n`;
+          schema += `3. 숫자 연산은 그대로 사용 (CAST 불필요): AVG("${numCol || "금액"}")\n`;
+          schema += `4. 컬럼명은 위 스키마에 있는 이름을 정확히 그대로 사용할 것. 절대 영어로 번역하거나 축약하지 말 것\n`;
+          schema += `   사용 가능한 컬럼: ${columnNames.join(', ')}\n`;
 
-          // DCAT 3.0 DQV 컨텍스트 보호막: 품질 경고 주입
           const qualityContext = await qualityService.getQualityContext(dataset.id);
           if (qualityContext) {
             schema += `\n${qualityContext}\n`;
@@ -175,8 +187,6 @@ async function buildDynamicSchema(targetDatasetId?: number): Promise<{ schema: s
           schema += `\n쿼리 예시: SELECT raw_content FROM unstructured_data WHERE dataset_id = ${dataset.id} AND search_text LIKE '%검색어%'\n`;
         }
       }
-
-      schema += `\n[참고] 정형 데이터는 JSON 형식으로 저장됨. data->>'컬럼명'으로 접근\n`;
     }
   } catch (err) {
     console.error("Error building dynamic schema:", err);
@@ -188,30 +198,12 @@ async function buildDynamicSchema(targetDatasetId?: number): Promise<{ schema: s
 }
 
 const ENHANCED_SCHEMA = `
-=== 데이터베이스 스키마 (PostgreSQL) ===
+=== 데이터베이스 스키마 (DuckDB) ===
 
-기본 데이터베이스에는 사전 정의된 테이블이 없습니다.
-사용자가 업로드한 데이터셋(structured_data)을 통해서만 질의가 가능합니다.
+사용자가 업로드한 데이터셋을 통해서만 질의가 가능합니다.
+각 데이터셋은 dataset_N 이름의 테이블로 저장되어 있습니다.
 `;
 
-/**
- * structured_data 쿼리 결과에서 JSONB 'data' 컬럼을 개별 컬럼으로 펼침.
- * 예: { id: 1, dataset_id: 3, data: { "이름": "홍길동" } }
- *   → { "이름": "홍길동" }
- */
-function flattenJsonbRows(rows: any[]): any[] {
-  if (rows.length === 0) return rows;
-
-  const first = rows[0];
-  if (!first || typeof first.data !== "object" || first.data === null) return rows;
-
-  return rows.map((row) => {
-    if (typeof row.data === "object" && row.data !== null && !Array.isArray(row.data)) {
-      return { ...row.data };
-    }
-    return row;
-  });
-}
 
 export async function registerRoutes(
   httpServer: Server,
@@ -271,7 +263,7 @@ export async function registerRoutes(
 
       let provenanceInstruction = "";
       if (provenance && provenance.qualityScore >= 0) {
-        provenanceInstruction = `\n- 답변 마지막에 "---출처---"를 적고 다음 정보를 한 줄로 요약: 데이터셋: ${provenance.datasetName}, 행 수: ${provenance.rowCount.toLocaleString()}, 품질 점수: ${provenance.qualityScore}/100${provenance.warnings.length > 0 ? `, 주의: ${provenance.warnings.slice(0, 2).join("; ")}` : ""}`;
+        provenanceInstruction = `\n- 답변 마지막에 "---출처---"를 적고 다음 정보를 한 줄로 요약: 데이터셋: ${provenance.datasetName}, 품질 점수: ${provenance.qualityScore}/100${provenance.warnings.length > 0 ? `, 주의: ${provenance.warnings.slice(0, 2).join("; ")}` : ""}`;
       }
 
       const summaryPrompt = `
@@ -281,7 +273,7 @@ export async function registerRoutes(
 
 작업:
 - 데이터를 기반으로 사용자 질문에 친절하게 한국어로 답변
-- 숫자가 있으면 읽기 쉽게 포맷 (예: 1000000 → 100만)
+- 숫자는 천 단위 구분자(,)만 적용하여 원본값 그대로 표시할 것 (COUNT: 10000 → "10,000건" / SUM: 825136460 → "825,136,460원" / AVG: 소수점은 반올림하여 정수로 표시) — 만·억 등 한국어 단위로 변환 절대 금지
 - 데이터가 없으면 "조회된 데이터가 없습니다"라고 안내
 - SQL이나 기술 용어 사용 금지, 결과만 자연스럽게 설명${provenanceInstruction}
 - 답변 마지막에 "---추천 질문---"이라고 적고, 이어서 데이터 분석에 도움이 될만한 후속 질문 3가지를 줄바꿈으로 구분하여 작성해줘.
@@ -313,7 +305,7 @@ export async function registerRoutes(
       res.json({
         answer: finalAnswer,
         sql: pipelineResult.generatedSql,
-        data: flattenJsonbRows(pipelineResult.queryResult),
+        data: pipelineResult.queryResult,
         suggestedQuestions,
         validation: pipelineResult.validation,
         provenance,
@@ -378,13 +370,47 @@ export async function registerRoutes(
         return;
       }
 
-      const flatRows = flattenJsonbRows(pipelineResult.queryResult);
-      sendEvent("data", { rows: flatRows, rowCount: flatRows.length });
+      sendEvent("data", { rows: pipelineResult.queryResult, rowCount: pipelineResult.queryResult.length });
 
       const provenance = datasetId
         ? await qualityService.getProvenanceInfo(datasetId)
         : null;
-      sendEvent("done", { mode: "sql_only", validation: pipelineResult.validation, provenance });
+
+      sendEvent("step", { step: "summarizing", label: "답변 생성 중..." });
+
+      let provenanceInstruction = "";
+      if (provenance && provenance.qualityScore >= 0) {
+        provenanceInstruction = `\n- 답변 마지막에 "---출처---"를 적고 다음 정보를 한 줄로 요약: 데이터셋: ${provenance.datasetName}, 품질 점수: ${provenance.qualityScore}/100${provenance.warnings.length > 0 ? `, 주의: ${provenance.warnings.slice(0, 2).join("; ")}` : ""}`;
+      }
+
+      const summaryPrompt = `
+사용자 질문: "${message}"
+실행된 SQL: "${pipelineResult.generatedSql}"
+결과 데이터: ${JSON.stringify(pipelineResult.queryResult.slice(0, 10))} ${pipelineResult.queryResult.length > 10 ? `(총 ${pipelineResult.queryResult.length}건 중 10건 표시)` : `(${pipelineResult.queryResult.length}건)`}
+
+작업:
+- 데이터를 기반으로 사용자 질문에 친절하게 한국어로 답변
+- 숫자는 천 단위 구분자(,)만 적용하여 원본값 그대로 표시할 것 (COUNT: 10000 → "10,000건" / SUM: 825136460 → "825,136,460원" / AVG: 소수점은 반올림하여 정수로 표시) — 만·억 등 한국어 단위로 변환 절대 금지
+- 데이터가 없으면 "조회된 데이터가 없습니다"라고 안내
+- SQL이나 기술 용어 사용 금지, 결과만 자연스럽게 설명${provenanceInstruction}
+`;
+
+      let answer = "결과를 확인해 주세요.";
+      try {
+        answer = await generateTextPrimary({
+          systemPrompt: "당신은 친절한 데이터 분석 어시스턴트입니다. 자연스럽고 간결한 한국어로 답변하세요.",
+          userPrompt: summaryPrompt,
+          temperature: 0.2,
+          maxTokens: 512,
+        });
+      } catch {}
+
+      sendEvent("done", {
+        answer,
+        mode: "sql_only",
+        validation: pipelineResult.validation,
+        provenance,
+      });
       res.end();
     } catch (err: any) {
       if (err.name === "AbortError") return;
@@ -453,15 +479,9 @@ export async function registerRoutes(
       let rows: any[] = [];
 
       if (ds.dataType === "structured") {
-        // Data in PostgreSQL
-        const result = await db
-          .select()
-          .from(structuredData)
-          .where(eq(structuredData.datasetId, id))
-          .orderBy(structuredData.rowIndex)
-          .limit(limit)
-          .offset(offset);
-        rows = result.map((r) => r.data);
+        rows = await duckdb.executeQuery(
+          `SELECT * FROM "dataset_${id}" LIMIT ${limit} OFFSET ${offset}`,
+        );
       } else {
         // Unstructured data from PostgreSQL
         const result = await db
@@ -535,6 +555,18 @@ export async function registerRoutes(
     }
   });
 
+  app.post("/api/datasets/:id/quality-recompute", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      await db.delete(datasetQualityMetrics).where(eq(datasetQualityMetrics.datasetId, id));
+      await qualityService.computeQualityMetrics(id);
+      res.json({ message: "ok" });
+    } catch (err) {
+      console.error("Quality recompute error:", err);
+      res.status(500).json({ message: "Failed to recompute quality metrics" });
+    }
+  });
+
   // 데이터 품질 리포트
   app.get("/api/datasets/:id/quality-report", async (req, res) => {
     try {
@@ -570,99 +602,78 @@ export async function registerRoutes(
         return res.status(400).json({ message: "No column info available" });
       }
 
+      const srcTable = `"dataset_${id}"`;
       const useSampling = ds.rowCount > 10000;
       const sampleCte = useSampling
-        ? `WITH sampled AS (SELECT * FROM structured_data WHERE dataset_id = ${id} ORDER BY RANDOM() LIMIT 10000)`
-        : `WITH sampled AS (SELECT * FROM structured_data WHERE dataset_id = ${id})`;
+        ? `WITH sampled AS (SELECT * FROM ${srcTable} USING SAMPLE 10000)`
+        : `WITH sampled AS (SELECT * FROM ${srcTable})`;
       const tableName = "sampled";
 
-      // 메인 집계 쿼리 동적 생성
       const selectParts: string[] = [`COUNT(*) AS total_count`];
 
       for (const col of columnInfo) {
-        const colKey = col.name.replace(/'/g, "''");
+        const q = `"${col.name}"`;
         const colAlias = col.name.replace(/[^a-zA-Z0-9_\uAC00-\uD7A3]/g, "_");
 
-        // null/빈값 카운트
         selectParts.push(
-          `SUM(CASE WHEN data->>'${colKey}' IS NULL OR TRIM(data->>'${colKey}') = '' THEN 1 ELSE 0 END) AS "${colAlias}_null"`
+          `SUM(CASE WHEN ${q} IS NULL OR CAST(${q} AS VARCHAR) = '' THEN 1 ELSE 0 END) AS "${colAlias}_null"`,
         );
-        // 고유값 수
         selectParts.push(
-          `COUNT(DISTINCT data->>'${colKey}') AS "${colAlias}_unique"`
+          `COUNT(DISTINCT ${q}) AS "${colAlias}_unique"`,
         );
 
         if (col.type === "number") {
-          // 타입 일관성 (숫자 정규식)
           selectParts.push(
-            `SUM(CASE WHEN data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND data->>'${colKey}' ~ '^-?[0-9,]+\\.?[0-9]*$' THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`
+            `SUM(CASE WHEN TRY_CAST(${q} AS DOUBLE) IS NOT NULL THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`,
           );
-          // 숫자 통계 (숫자 정규식 필터 + DOUBLE PRECISION으로 오버플로 방지)
-          const numFilter = `data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND REGEXP_REPLACE(TRIM(data->>'${colKey}'), ',', '', 'g') ~ '^-?[0-9]+\\.?[0-9]*$'`;
-          const numCast = `CAST(REGEXP_REPLACE(TRIM(data->>'${colKey}'), ',', '', 'g') AS DOUBLE PRECISION)`;
-          selectParts.push(
-            `MIN(CASE WHEN ${numFilter} THEN ${numCast} END) AS "${colAlias}_min"`
-          );
-          selectParts.push(
-            `MAX(CASE WHEN ${numFilter} THEN ${numCast} END) AS "${colAlias}_max"`
-          );
-          selectParts.push(
-            `AVG(CASE WHEN ${numFilter} THEN ${numCast} END) AS "${colAlias}_mean"`
-          );
-          selectParts.push(
-            `STDDEV(CASE WHEN ${numFilter} THEN ${numCast} END) AS "${colAlias}_stddev"`
-          );
+          selectParts.push(`MIN(TRY_CAST(${q} AS DOUBLE)) AS "${colAlias}_min"`);
+          selectParts.push(`MAX(TRY_CAST(${q} AS DOUBLE)) AS "${colAlias}_max"`);
+          selectParts.push(`AVG(TRY_CAST(${q} AS DOUBLE)) AS "${colAlias}_mean"`);
+          selectParts.push(`STDDEV(TRY_CAST(${q} AS DOUBLE)) AS "${colAlias}_stddev"`);
         } else if (col.type === "date") {
           selectParts.push(
-            `SUM(CASE WHEN data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND data->>'${colKey}' ~ '^\\d{4}[-/]\\d{2}[-/]\\d{2}' THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`
+            `SUM(CASE WHEN TRY_CAST(${q} AS DATE) IS NOT NULL THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`,
           );
-          selectParts.push(`MIN(data->>'${colKey}') AS "${colAlias}_min_date"`);
-          selectParts.push(`MAX(data->>'${colKey}') AS "${colAlias}_max_date"`);
+          selectParts.push(`MIN(CAST(${q} AS VARCHAR)) AS "${colAlias}_min_date"`);
+          selectParts.push(`MAX(CAST(${q} AS VARCHAR)) AS "${colAlias}_max_date"`);
         } else if (col.type === "boolean") {
           selectParts.push(
-            `SUM(CASE WHEN data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND LOWER(TRIM(data->>'${colKey}')) IN ('true','false','yes','no','1','0','y','n','예','아니오') THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`
+            `SUM(CASE WHEN LOWER(CAST(${q} AS VARCHAR)) IN ('true','false','yes','no','1','0','y','n','예','아니오') THEN 1 ELSE 0 END) AS "${colAlias}_type_match"`,
           );
         } else {
-          // text: 길이 통계
-          selectParts.push(
-            `MIN(LENGTH(data->>'${colKey}')) AS "${colAlias}_min_len"`
-          );
-          selectParts.push(
-            `MAX(LENGTH(data->>'${colKey}')) AS "${colAlias}_max_len"`
-          );
+          selectParts.push(`MIN(LENGTH(CAST(${q} AS VARCHAR))) AS "${colAlias}_min_len"`);
+          selectParts.push(`MAX(LENGTH(CAST(${q} AS VARCHAR))) AS "${colAlias}_max_len"`);
         }
       }
 
       const mainQuery = `${sampleCte} SELECT ${selectParts.join(", ")} FROM ${tableName}`;
-      const mainResult = await db.execute(sql.raw(mainQuery));
-      const stats = (mainResult as any).rows[0];
-      const totalCount = parseInt(stats.total_count);
+      const mainRows = await duckdb.executeQuery(mainQuery);
+      const stats = mainRows[0] as Record<string, any>;
+      const totalCount = Number(stats.total_count);
 
-      // 텍스트 컬럼 top 5 값 쿼리
       const textTopValues: Record<string, { value: string; count: number }[]> = {};
       const textCols = columnInfo.filter((c) => c.type === "text");
       for (const col of textCols) {
-        const colKey = col.name.replace(/'/g, "''");
-        const topQuery = `${sampleCte} SELECT data->>'${colKey}' AS value, COUNT(*) AS cnt FROM ${tableName} WHERE data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' GROUP BY data->>'${colKey}' ORDER BY cnt DESC LIMIT 5`;
-        const topResult = await db.execute(sql.raw(topQuery));
-        textTopValues[col.name] = (topResult as any).rows.map((r: any) => ({
-          value: r.value,
-          count: parseInt(r.cnt),
+        const q = `"${col.name}"`;
+        const topQuery = `${sampleCte} SELECT CAST(${q} AS VARCHAR) AS value, COUNT(*) AS cnt FROM ${tableName} WHERE ${q} IS NOT NULL AND CAST(${q} AS VARCHAR) != '' GROUP BY ${q} ORDER BY cnt DESC LIMIT 5`;
+        const topRows = await duckdb.executeQuery(topQuery);
+        textTopValues[col.name] = topRows.map((r: any) => ({
+          value: String(r.value),
+          count: Number(r.cnt),
         }));
       }
 
-      // 숫자 컬럼 이상치 카운트
       const outlierCounts: Record<string, number> = {};
       const numCols = columnInfo.filter((c) => c.type === "number");
       for (const col of numCols) {
         const colAlias = col.name.replace(/[^a-zA-Z0-9_\uAC00-\uD7A3]/g, "_");
-        const mean = parseFloat(stats[`${colAlias}_mean`]);
-        const stddev = parseFloat(stats[`${colAlias}_stddev`]);
+        const mean = Number(stats[`${colAlias}_mean`]);
+        const stddev = Number(stats[`${colAlias}_stddev`]);
         if (!isNaN(mean) && !isNaN(stddev) && stddev > 0) {
-          const colKey = col.name.replace(/'/g, "''");
-          const outlierQuery = `${sampleCte} SELECT COUNT(*) AS cnt FROM ${tableName} WHERE data->>'${colKey}' IS NOT NULL AND TRIM(data->>'${colKey}') != '' AND data->>'${colKey}' ~ '^-?[0-9,]+\\.?[0-9]*$' AND ABS(CAST(REGEXP_REPLACE(TRIM(data->>'${colKey}'), ',', '', 'g') AS DOUBLE PRECISION) - ${mean}) > 3 * ${stddev}`;
-          const outlierResult = await db.execute(sql.raw(outlierQuery));
-          outlierCounts[col.name] = parseInt((outlierResult as any).rows[0].cnt);
+          const q = `"${col.name}"`;
+          const outlierQuery = `${sampleCte} SELECT COUNT(*) AS cnt FROM ${tableName} WHERE TRY_CAST(${q} AS DOUBLE) IS NOT NULL AND ABS(TRY_CAST(${q} AS DOUBLE) - ${mean}) > 3 * ${stddev}`;
+          const outlierRows = await duckdb.executeQuery(outlierQuery);
+          outlierCounts[col.name] = Number(outlierRows[0]?.cnt ?? 0);
         } else {
           outlierCounts[col.name] = 0;
         }
@@ -824,7 +835,7 @@ export async function registerRoutes(
         // Keep original if decoding fails
       }
 
-      // Create dataset record (without DuckDB table name first)
+      // Create dataset record
       const [newDataset] = await db
         .insert(datasets)
         .values({
@@ -839,18 +850,7 @@ export async function registerRoutes(
 
       // Insert data rows
       if (dataType === "structured" && columnInfo) {
-        // [차이점 2] 정형 데이터 처리
-        // 목적: SQL 쿼리를 통한 정확한 데이터 분석 및 통계
-        // 방식: 각 행을 JSON 객체로 유지하여 저장 (data->>'column' 형태로 쿼리 가능)
-        const batchSize = 100;
-        for (let i = 0; i < rows.length; i += batchSize) {
-          const batch = rows.slice(i, i + batchSize).map((row, idx) => ({
-            datasetId: newDataset.id,
-            rowIndex: i + idx,
-            data: row,
-          }));
-          await db.insert(structuredData).values(batch);
-        }
+        await duckdb.createTableFromCSV(newDataset.id, csvContent, columnInfo);
       } else {
         // [차이점 3] 비정형 데이터 처리
         // 목적: 텍스트 기반의 의미 검색 및 RAG(검색 증강 생성)
@@ -1112,7 +1112,7 @@ export async function registerRoutes(
       const id = parseInt(req.params.id);
       console.log(`[Delete] Request received for dataset ID: ${id}`);
 
-      // Get dataset to check for DuckDB table
+      // Get dataset info
       const [dataset] = await db
         .select()
         .from(datasets)
@@ -1122,6 +1122,13 @@ export async function registerRoutes(
       if (!dataset) {
         console.log(`[Delete] Dataset ID ${id} not found`);
         return res.status(404).json({ message: "Dataset not found" });
+      }
+
+      // DuckDB 테이블 삭제
+      if (dataset.dataType === "structured") {
+        await duckdb.dropTable(id).catch(err =>
+          console.error(`[Delete] DuckDB 테이블 삭제 실패:`, err),
+        );
       }
 
       // Delete from PostgreSQL (cascade will delete related data)
@@ -1192,6 +1199,21 @@ export async function registerRoutes(
   // Get recommended Ollama models for low-spec systems
   app.get("/api/ollama/recommended-models", async (req, res) => {
     res.json({ models: ollamaService.RECOMMENDED_OLLAMA_MODELS });
+  });
+
+  // 폴백 LLM 설정
+  app.get("/api/fallback/config", (req, res) => {
+    res.json(getFallbackConfig());
+  });
+
+  app.put("/api/fallback/config", (req, res) => {
+    const { type, localModel, externalModel } = req.body;
+    setFallbackConfig({ type, localModel, externalModel });
+    res.json(getFallbackConfig());
+  });
+
+  app.get("/api/fallback/external-models", (req, res) => {
+    res.json({ models: OPENROUTER_FREE_MODELS });
   });
 
   return httpServer;

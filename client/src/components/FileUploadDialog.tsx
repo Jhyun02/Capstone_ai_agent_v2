@@ -276,7 +276,7 @@ export function FileUploadDialog({
                 >
                   <div className="flex items-center gap-2">
                     <FileText className="w-4 h-4" />
-                    <span>비정형 데이터 (지식베이스용 - 텍스트)</span>
+                    <span>비정형 데이터 (텍스트 검색용)</span>
                   </div>
                 </SelectItem>
               </SelectContent>

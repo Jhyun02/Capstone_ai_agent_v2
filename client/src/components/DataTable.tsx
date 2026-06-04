@@ -4,6 +4,15 @@ interface DataTableProps {
   data: any[];
 }
 
+function formatCell(value: unknown): string {
+  if (value == null || value === "") return "";
+  const str = String(value);
+  const num = Number(str);
+  if (str.trim() === "" || isNaN(num)) return str;
+  if (!isFinite(num)) return str;
+  return Math.round(num).toLocaleString("ko-KR");
+}
+
 export function DataTable({ data }: DataTableProps) {
   if (!data || data.length === 0) {
     return (
@@ -39,7 +48,7 @@ export function DataTable({ data }: DataTableProps) {
               >
                 {columns.map((col) => (
                   <td key={`${i}-${col}`} className="px-3 sm:px-6 py-2.5 sm:py-4 whitespace-nowrap text-foreground/80">
-                    {row[col]?.toString() ?? <span className="text-muted-foreground italic">null</span>}
+                    {row[col] != null && row[col] !== "" ? formatCell(row[col]) : <span className="text-muted-foreground italic">null</span>}
                   </td>
                 ))}
               </motion.tr>

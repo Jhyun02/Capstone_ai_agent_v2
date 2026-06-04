@@ -17,7 +17,6 @@ export type SqlValidationItem = z.infer<typeof sqlValidationItemSchema>;
 export type SqlValidation = z.infer<typeof sqlValidationSchema>;
 
 export const pipelineLogSchema = z.object({
-  mode: z.enum(["legacy", "enhanced"]),
   primaryLlm: z.enum(["ollama", "openrouter"]),
   primarySql: z.string(),
   primaryLatencyMs: z.number(),
@@ -77,23 +76,6 @@ export const api = {
     },
   },
 };
-
-// SQL LLM 검증 스키마
-export const sqlValidateInputSchema = z.object({
-  userQuestion: z.string(),
-  sql: z.string(),
-  executionError: z.string().nullable().optional(),
-  resultRowCount: z.number().int().nonnegative().nullable().optional(),
-});
-
-export const sqlValidateOutputSchema = z.object({
-  verdict: z.enum(["pass", "warn", "fail"]),
-  summary: z.string(),
-  checks: z.array(z.string()),
-});
-
-export type SqlValidateInput = z.infer<typeof sqlValidateInputSchema>;
-export type SqlValidateOutput = z.infer<typeof sqlValidateOutputSchema>;
 
 // 인사이트 생성 스키마
 export const insightInputSchema = z.object({

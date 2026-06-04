@@ -15,16 +15,14 @@ import { DatabasePage } from "@/components/DatabasePage";
 import { FileUploadDialog } from "@/components/FileUploadDialog";
 import { ProvenanceFootnote } from "@/components/ProvenanceFootnote";
 import { InsightOverlay } from "@/components/InsightOverlay";
+import { BeeIcon } from "@/components/BeeIcon";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Filter,
-  Bot,
   User,
   AlertCircle,
   Sparkles,
-  Terminal,
   Database,
-  BookOpen,
   Brain,
   Loader2,
 } from "lucide-react";
@@ -52,15 +50,12 @@ interface StoredConversation {
   updatedAt: string;
   messages: Message[];
   datasetId?: number | null;
+  insight?: string | null;
 }
-
-type ChatMode = "sql" | "rag" | "auto";
 
 interface AppSettings {
   modelName: string;
   temperature: number;
-  useRag: boolean;
-  chatMode: ChatMode;
 }
 
 export default function Home() {
@@ -93,20 +88,13 @@ export default function Home() {
       const saved = localStorage.getItem("sqlchat_settings");
       if (saved) {
         try {
-          const parsed = JSON.parse(saved);
-          // 마이그레이션: 기존 useRag → chatMode
-          if (parsed.chatMode === undefined) {
-            parsed.chatMode = parsed.useRag ? "rag" : "sql";
-          }
-          return parsed;
+          return JSON.parse(saved);
         } catch {}
       }
     }
     return {
       modelName: "mistralai/mistral-7b-instruct:free",
       temperature: 0,
-      useRag: false,
-      chatMode: "auto" as ChatMode,
     };
   });
   const [isFileDialogOpen, setIsFileDialogOpen] = useState(false);
@@ -116,6 +104,7 @@ export default function Home() {
   >({});
   const [selectedDatasetId, setSelectedDatasetId] = useState<number | null>(null);
   const [conversationDatasets, setConversationDatasets] = useState<Record<string, number | null>>({});
+  const [conversationInsights, setConversationInsights] = useState<Record<string, string>>({});
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const hasInitialized = useRef(false);
@@ -124,7 +113,7 @@ export default function Home() {
   // 폴백 함수: 스트리밍 실패 시 기존 chatMutation 사용
   const handleFallback = useCallback((message: string, datasetId?: number) => {
     chatMutation.mutate(
-      { message, useRag: false, datasetId: datasetId || undefined },
+      { message, datasetId: datasetId || undefined },
       {
         onSuccess: (data) => {
           const responseMessage: Message = {
@@ -138,16 +127,6 @@ export default function Home() {
             timestamp: new Date(),
           };
           setMessages((prev) => [...prev, responseMessage]);
-
-          if (data.sql?.trim()) {
-            requestLlmValidation(
-              responseMessage.id,
-              message,
-              data.sql,
-              (data as any).error,
-              data.data?.length,
-            );
-          }
         },
         onError: (error) => {
           const errorMessage: Message = {
@@ -253,18 +232,26 @@ export default function Home() {
     return Array.from(used);
   }, [selectedDatasetId, datasetsList, messages]);
 
+  const handleInsightResult = useCallback((result: string) => {
+    if (activeConversationId) {
+      setConversationInsights((prev) => ({ ...prev, [activeConversationId]: result }));
+    }
+  }, [activeConversationId]);
+
   const insight = useInsight({
     messages,
     usedAnalyzableColumnsList,
     enabled: inferenceStatus.enabled,
     reliabilityWarning: inferenceStatus.reliabilityWarning,
+    savedResult: activeConversationId ? conversationInsights[activeConversationId] ?? null : null,
+    onResult: handleInsightResult,
   });
 
   const makeWelcomeMessage = (): Message => ({
     id: "welcome",
     role: "assistant",
     content:
-      '안녕하세요! 저는 SQL 데이터 어시스턴트입니다. 제품 및 판매 데이터를 분석하는 데 도움을 드릴 수 있습니다. "가장 많이 팔린 제품은?" 또는 "이번 주 판매량을 보여줘"와 같은 질문을 해보세요.',
+      '안녕하세요! 쿼비예요 🐝 데이터에 대해 궁금한 점을 물어보세요!',
     timestamp: new Date(),
   });
 
@@ -294,13 +281,16 @@ export default function Home() {
           });
 
           const datasetMap: Record<string, number | null> = {};
+          const insightMap: Record<string, string> = {};
           parsed.forEach((c) => {
             if (c.datasetId) datasetMap[c.id] = c.datasetId;
+            if (c.insight) insightMap[c.id] = c.insight;
           });
 
           setConversations(restored);
           setConversationMessages(msgMap);
           setConversationDatasets(datasetMap);
+          setConversationInsights(insightMap);
           setActiveConversationId(restored[0].id);
           setSelectedDatasetId(datasetMap[restored[0].id] || null);
           const firstMsgs = msgMap[restored[0].id];
@@ -359,6 +349,7 @@ export default function Home() {
           error: m.error,
         })),
         datasetId: conversationDatasets[c.id] || null,
+        insight: conversationInsights[c.id] || null,
       }));
 
     try {
@@ -411,7 +402,7 @@ export default function Home() {
   // Scroll to bottom on new messages or streaming updates
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, chatMutation.isPending, stream.isStreaming, stream.sql, stream.data, stream.sources]);
+  }, [messages, chatMutation.isPending, stream.isStreaming, stream.sql, stream.data]);
 
   function createNewConversation() {
     // Save current messages to the map before switching
@@ -442,59 +433,22 @@ export default function Home() {
     setActiveTab("chat");
   }
 
-  const requestLlmValidation = useCallback((msgId: string, userQuestion: string, sqlText: string, error: string | undefined, rowCount: number | undefined) => {
-    fetch("/api/sql-validate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        userQuestion,
-        sql: sqlText,
-        executionError: error || null,
-        resultRowCount: rowCount ?? null,
-      }),
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((verdict) => {
-        if (verdict) {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === msgId ? { ...m, llmVerdict: verdict } : m))
-          );
-        }
-      })
-      .catch(() => {});
-  }, []);
-
   // 스트리밍 완료 시 메시지로 변환하여 대화 기록에 저장
   const prevStreamStep = useRef(stream.currentStep);
   useEffect(() => {
     if (prevStreamStep.current !== "done" && stream.currentStep === "done") {
-      const hasSql = !!stream.sql?.trim();
       const responseMessage: Message = {
         id: crypto.randomUUID(),
         role: "assistant",
         content: stream.answer || "",
         sql: stream.sql,
         data: stream.data,
-        sources: stream.sources,
         validation: stream.validation,
         provenance: stream.provenance,
-        llmVerdict: hasSql ? null : undefined,
         timestamp: new Date(),
       };
 
       setMessages((prev) => [...prev, responseMessage]);
-
-      if (hasSql) {
-        const lastUserMsg = messages.filter((m) => m.role === "user").pop();
-        requestLlmValidation(
-          responseMessage.id,
-          lastUserMsg?.content || "",
-          stream.sql,
-          undefined,
-          stream.data?.length,
-        );
-      }
-
       stream.reset();
     }
     prevStreamStep.current = stream.currentStep;
@@ -512,43 +466,7 @@ export default function Home() {
 
     const targetDatasetId = datasetId !== undefined ? datasetId : selectedDatasetId;
 
-    if (settings.chatMode === "rag") {
-      // RAG 모드는 기존 방식 유지
-      chatMutation.mutate(
-        { message: content, useRag: true, datasetId: targetDatasetId || undefined },
-        {
-          onSuccess: (data) => {
-            const responseMessage: Message = {
-              id: crypto.randomUUID(),
-              role: "assistant",
-              content: data.answer,
-              sql: data.sql,
-              data: data.data,
-              sources: (data as any).sources,
-              error: (data as any).error,
-              timestamp: new Date(),
-            };
-            setMessages((prev) => [...prev, responseMessage]);
-          },
-          onError: (error) => {
-            const errorMessage: Message = {
-              id: crypto.randomUUID(),
-              role: "assistant",
-              content: "죄송합니다, 요청을 처리하는 중 오류가 발생했습니다.",
-              error: error.message,
-              timestamp: new Date(),
-            };
-            setMessages((prev) => [...prev, errorMessage]);
-          },
-        },
-      );
-    } else if (settings.chatMode === "sql") {
-      // SQL 분석 모드: 기존 스트리밍
-      stream.sendStream(content, targetDatasetId || undefined, "sql");
-    } else {
-      // 통합 분석 모드 (auto): hybrid 스트리밍
-      stream.sendStream(content, targetDatasetId || undefined, "hybrid");
-    }
+    stream.sendStream(content, targetDatasetId || undefined);
   };
 
   const handleSelectConversation = (id: string) => {
@@ -655,13 +573,13 @@ export default function Home() {
                   flex-shrink-0 w-10 h-10 rounded-xl flex items-center justify-center shadow-sm
                   ${
                     msg.role === "assistant"
-                      ? "bg-gradient-to-br from-primary to-indigo-600 text-white shadow-primary/20"
+                      ? "bg-amber-100 dark:bg-amber-900/30 shadow-amber-200/30"
                       : "bg-muted text-muted-foreground"
                   }
                 `}
                 >
                   {msg.role === "assistant" ? (
-                    <Bot className="w-6 h-6" />
+                    <BeeIcon size={28} />
                   ) : (
                     <User className="w-6 h-6" />
                   )}
@@ -703,7 +621,7 @@ export default function Home() {
                           animate={{ opacity: 1, height: "auto" }}
                           className="w-full"
                         >
-                          <SqlBlock code={msg.sql} validation={msg.validation} llmVerdict={msg.llmVerdict} />
+                          <SqlBlock code={msg.sql} validation={msg.validation} />
                         </motion.div>
                       )}
 
@@ -743,47 +661,6 @@ export default function Home() {
                         </motion.div>
                       )}
 
-                      {msg.sources && msg.sources.length > 0 && (
-                        <motion.div
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          transition={{ delay: 0.2 }}
-                          className="w-full mt-3"
-                        >
-                          <div className="p-3 rounded-lg bg-muted/50 border border-border/50">
-                            <p className="text-xs font-medium text-muted-foreground mb-2 flex items-center gap-1">
-                              <BookOpen className="w-3 h-3" />
-                              출처
-                            </p>
-                            <div className="space-y-2">
-                              {msg.sources.slice(0, 3).map((source, idx) => (
-                                <div
-                                  key={source.chunkId}
-                                  className="text-xs p-2 rounded bg-background border border-border/30"
-                                >
-                                  <div className="flex items-center gap-2 mb-1">
-                                    <span className="font-medium text-foreground">
-                                      {source.documentName}
-                                    </span>
-                                    {source.pageNumber && (
-                                      <span className="text-muted-foreground">
-                                        ({source.pageNumber}페이지)
-                                      </span>
-                                    )}
-                                    <span className="text-muted-foreground/60 text-[10px] ml-auto">
-                                      관련도: {Math.round(source.score * 100)}%
-                                    </span>
-                                  </div>
-                                  <p className="text-muted-foreground line-clamp-2">
-                                    {source.content}
-                                  </p>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        </motion.div>
-                      )}
-
                     </div>
                   )}
 
@@ -810,11 +687,11 @@ export default function Home() {
               animate={{ opacity: 1, y: 0 }}
               className="flex gap-4"
             >
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-primary to-indigo-600 text-white flex items-center justify-center shadow-lg shadow-primary/20">
-                <Sparkles className="w-5 h-5 animate-pulse" />
+              <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-900/30 flex items-center justify-center shadow-lg shadow-amber-200/30 animate-pulse">
+                <BeeIcon size={28} />
               </div>
               <div className="flex flex-col gap-2 max-w-[90%] sm:max-w-[85%]">
-                <StepProgress currentStep={stream.currentStep} mode={stream.mode} />
+                <StepProgress currentStep={stream.currentStep} />
 
                 {stream.sql && (
                   <motion.div
@@ -840,55 +717,19 @@ export default function Home() {
                   </motion.div>
                 )}
 
-                {stream.sources && stream.sources.length > 0 && (
-                  <motion.div
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    className="w-full mt-3"
-                  >
-                    <div className="p-3 rounded-lg bg-muted/50 border border-border/50">
-                      <p className="text-xs font-medium text-muted-foreground mb-2 flex items-center gap-1">
-                        <BookOpen className="w-3 h-3" />
-                        출처
-                      </p>
-                      <div className="space-y-2">
-                        {stream.sources.slice(0, 3).map((source, idx) => (
-                          <div
-                            key={source.chunkId || idx}
-                            className="text-xs p-2 rounded bg-background border border-border/30"
-                          >
-                            <div className="flex items-center gap-2 mb-1">
-                              <span className="font-medium text-foreground">
-                                {source.documentName}
-                              </span>
-                              {source.pageNumber && (
-                                <span className="text-muted-foreground">
-                                  ({source.pageNumber}페이지)
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-muted-foreground line-clamp-2">
-                              {source.content}
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
               </div>
             </motion.div>
           )}
 
-          {/* RAG 모드 또는 폴백 시 기존 로딩 표시 */}
+          {/* 폴백 시 로딩 표시 */}
           {chatMutation.isPending && !stream.isStreaming && (
             <motion.div
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               className="flex gap-4"
             >
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-primary to-indigo-600 text-white flex items-center justify-center shadow-lg shadow-primary/20">
-                <Sparkles className="w-5 h-5 animate-pulse" />
+              <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-900/30 flex items-center justify-center shadow-lg shadow-amber-200/30 animate-pulse">
+                <BeeIcon size={28} />
               </div>
               <div className="flex flex-col gap-2">
                 <div className="flex items-center gap-2 p-4 rounded-2xl rounded-tl-none bg-card border border-border/50 shadow-sm w-fit">
@@ -897,9 +738,7 @@ export default function Home() {
                   <span className="w-2 h-2 rounded-full bg-primary animate-bounce" />
                 </div>
                 <span className="text-xs text-muted-foreground animate-pulse ml-1">
-                  {settings.chatMode === "rag"
-                    ? "문서 검색 중..."
-                    : "데이터베이스 분석 중..."}
+                  데이터베이스 분석 중...
                 </span>
               </div>
             </motion.div>
@@ -926,13 +765,10 @@ export default function Home() {
                               handleDatasetChange(ds.datasetId);
                               handleSend(query, ds.datasetId);
                             }}
-                            className="group relative p-3 sm:p-4 rounded-xl border border-primary/30 bg-primary/5 hover:border-primary hover:bg-primary/10 hover:shadow-lg hover:shadow-primary/5 text-left transition-all duration-300"
+                            className="group p-3 sm:p-4 rounded-xl border border-primary/30 bg-primary/5 hover:border-primary hover:bg-primary/10 hover:shadow-lg hover:shadow-primary/5 text-left transition-all duration-300"
                             data-testid={`dataset-query-${dsIdx}-${i}`}
                           >
-                            <div className="absolute top-3 sm:top-4 right-3 sm:right-4 text-primary/30 group-hover:text-primary transition-colors">
-                              <Database className="w-4 h-4" />
-                            </div>
-                            <span className="text-sm text-muted-foreground group-hover:text-foreground/90 transition-colors pr-6">
+                            <span className="text-sm text-muted-foreground group-hover:text-foreground/90 transition-colors">
                               "{query}"
                             </span>
                           </button>
@@ -945,7 +781,7 @@ export default function Home() {
                 // Default sample queries
                 <div className="space-y-3">
                   <div className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
-                    <Terminal className="w-4 h-4" />
+                    <Database className="w-4 h-4" />
                     <span>기본 테이블 질문</span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
@@ -953,13 +789,10 @@ export default function Home() {
                       <button
                         key={i}
                         onClick={() => handleSend(query)}
-                        className="group relative p-3 sm:p-4 rounded-xl border border-border bg-card hover:border-primary/50 hover:shadow-lg hover:shadow-primary/5 text-left transition-all duration-300"
+                        className="group p-3 sm:p-4 rounded-xl border border-border bg-card hover:border-primary/50 hover:shadow-lg hover:shadow-primary/5 text-left transition-all duration-300"
                         data-testid={`sample-query-${i}`}
                       >
-                        <div className="absolute top-3 sm:top-4 right-3 sm:right-4 text-primary/20 group-hover:text-primary transition-colors">
-                          <Terminal className="w-4 h-4" />
-                        </div>
-                        <span className="text-sm text-muted-foreground group-hover:text-foreground/80 transition-colors pr-6">
+                        <span className="text-sm text-muted-foreground group-hover:text-foreground/80 transition-colors">
                           "{query}"
                         </span>
                       </button>
@@ -974,42 +807,6 @@ export default function Home() {
 
       <div className="w-full bg-background border-t border-border pt-4 pb-4 px-2 sm:px-4 z-40 shrink-0">
         <div className="max-w-4xl mx-auto mb-2 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center rounded-full border border-border bg-muted p-0.5 gap-0.5" data-testid="button-mode-toggle">
-            <button
-              onClick={() => setSettings((prev) => ({ ...prev, chatMode: "sql" as ChatMode, useRag: false }))}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-all ${
-                settings.chatMode === "sql"
-                  ? "bg-background text-foreground shadow-sm border border-border"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <Database className="w-3 h-3" />
-              SQL 분석
-            </button>
-            <button
-              onClick={() => setSettings((prev) => ({ ...prev, chatMode: "rag" as ChatMode, useRag: true }))}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-all ${
-                settings.chatMode === "rag"
-                  ? "bg-background text-foreground shadow-sm border border-border"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <BookOpen className="w-3 h-3" />
-              지식베이스
-            </button>
-            <button
-              onClick={() => setSettings((prev) => ({ ...prev, chatMode: "auto" as ChatMode, useRag: false }))}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-all ${
-                settings.chatMode === "auto"
-                  ? "bg-primary/20 text-primary shadow-sm border border-primary/30"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              <Sparkles className="w-3 h-3" />
-              통합 분석
-            </button>
-          </div>
-
           <div className="flex items-center gap-2">
             <Filter className="w-3.5 h-3.5 text-muted-foreground" />
             <select
@@ -1025,23 +822,34 @@ export default function Home() {
               ))}
             </select>
 
-            <button
-              onClick={insight.requestInsight}
-              disabled={!inferenceStatus.enabled || insight.isLoading}
-              title={inferenceStatus.enabled ? "대화 기반 인사이트 생성" : inferenceStatus.notice}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
-                inferenceStatus.enabled && !insight.isLoading
-                  ? "bg-violet-500/10 text-violet-600 hover:bg-violet-500/20 border border-violet-500/30"
-                  : "bg-muted text-muted-foreground cursor-not-allowed"
-              }`}
-            >
-              {insight.isLoading ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : (
+            {insight.result && !insight.isLoading ? (
+              <button
+                onClick={insight.open}
+                title="저장된 인사이트 보기"
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-all bg-violet-500/20 text-violet-600 hover:bg-violet-500/30 border border-violet-500/40"
+              >
                 <Brain className="w-3 h-3" />
-              )}
-              {insight.isLoading ? "분석 중..." : "인사이트"}
-            </button>
+                인사이트 보기
+              </button>
+            ) : (
+              <button
+                onClick={insight.requestInsight}
+                disabled={!inferenceStatus.enabled || insight.isLoading}
+                title={inferenceStatus.enabled ? "대화 기반 인사이트 생성" : inferenceStatus.notice}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-all ${
+                  inferenceStatus.enabled && !insight.isLoading
+                    ? "bg-violet-500/10 text-violet-600 hover:bg-violet-500/20 border border-violet-500/30"
+                    : "bg-muted text-muted-foreground cursor-not-allowed"
+                }`}
+              >
+                {insight.isLoading ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Brain className="w-3 h-3" />
+                )}
+                {insight.isLoading ? "분석 중..." : "인사이트"}
+              </button>
+            )}
           </div>
         </div>
         <ChatInput onSend={handleSend} isLoading={chatMutation.isPending || stream.isStreaming} />
@@ -1085,7 +893,7 @@ export default function Home() {
   };
 
   return (
-    <div className="h-screen flex bg-background font-sans overflow-hidden">
+    <div className="h-dvh flex bg-background font-sans overflow-hidden">
       <FileUploadDialog
         open={isFileDialogOpen}
         onOpenChange={setIsFileDialogOpen}

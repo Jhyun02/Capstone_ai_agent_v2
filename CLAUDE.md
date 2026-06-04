@@ -35,12 +35,12 @@ No test framework is configured.
 
 **SQL generation pipeline** (`/api/sql-chat`):
 - `buildDynamicSchema()` constructs a schema string from uploaded dataset metadata
-- AI (OpenRouter or Ollama) generates SQL given the schema + user question
-- SQL executes against PostgreSQL (`structured_data` table with JSONB rows)
+- AI (OpenRouter or Ollama) generates DuckDB SQL given the schema + user question
+- SQL executes against DuckDB (`dataset_{id}` tables with real columns)
 - On SQL error: `fixSqlWithLLM()` retries once with the error message
 - AI summarizes the result rows in Korean
 
-**Dataset storage**: Uploaded CSVs are stored as JSONB rows in the `structured_data` table. DuckDB (`server/duckdb-service.ts`) is used for high-performance analytics queries. Access pattern: `data->>'columnname'` with mandatory `WHERE dataset_id = <id>`.
+**Dataset storage**: Uploaded CSVs are stored as DuckDB tables (`dataset_{id}`) via `server/duckdb-service.ts`. Each dataset gets its own table with real columns (no JSONB). PostgreSQL stores metadata (`datasets` table) and quality metrics. Access pattern: `SELECT "컬럼명" FROM dataset_9`.
 
 **RAG pipeline** (`/api/rag/query`):
 - Documents (PDF/DOC/DOCX/PPT) parsed by `server/document-parser.ts` with Tesseract.js OCR fallback
@@ -81,6 +81,6 @@ PORT=3000                                   # Default
 ## SQL Constraints (enforced via LLM prompt)
 
 - Only `SELECT` queries are allowed
-- Dataset queries must include `WHERE dataset_id = <id>`
-- Numeric/date columns require `CAST()` (stored as JSONB text)
-- No JOINs across `products`/`sales` and user dataset tables
+- Dataset queries use DuckDB table `dataset_{id}` (e.g. `FROM dataset_9`)
+- Column names must be quoted with double quotes (e.g. `"채널"`)
+- No CAST needed for numeric columns (DuckDB native types)
