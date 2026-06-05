@@ -20,7 +20,7 @@ import {
 import * as ollamaService from "./ollama-service";
 import * as qualityService from "./quality-service";
 import { executeSqlPipeline } from "./sql-pipeline";
-import { generateTextPrimary, getOpenRouterModel, OPENROUTER_FREE_MODELS, getFallbackConfig, setFallbackConfig } from "./services/ai";
+import { generateTextPrimary, generateTextSecondary, getOpenRouterModel, OPENROUTER_FREE_MODELS, getFallbackConfig, setFallbackConfig } from "./services/ai";
 import * as duckdb from "./duckdb-service";
 
 // buildDynamicSchema 캐시 (datasetId 기준, TTL 1분)
@@ -985,19 +985,53 @@ export async function registerRoutes(
     }
   });
 
-  // AI 인사이트 생성
+  // AI 인사이트 생성 (3단계 병렬 처리)
   app.post("/api/insight", async (req, res) => {
     try {
       const { systemPrompt, userPrompt } = insightInputSchema.parse(req.body);
 
-      const insight = await generateTextPrimary({
-        systemPrompt,
-        userPrompt,
-        temperature: 0.2,
-        maxTokens: 900,
-      });
+      const supplementarySystemPrompt =
+        "너는 데이터 분석 보조자다. 아래 분석에서 놓친 관점 3가지 이내를 간결하게 제시해라.";
 
-      res.json({ insight });
+      // 1단계: 모델A(주 분석) + 모델B(보완 관점) 병렬 실행
+      const [modelAResult, modelBResult] = await Promise.all([
+        generateTextPrimary({
+          systemPrompt,
+          userPrompt,
+          temperature: 0.2,
+          maxTokens: 900,
+        }),
+        (async (): Promise<string | null> => {
+          try {
+            return await generateTextSecondary({
+              systemPrompt: supplementarySystemPrompt,
+              userPrompt,
+              temperature: 0.3,
+              maxTokens: 180,
+            });
+          } catch {
+            return null;
+          }
+        })(),
+      ]);
+
+      // 2단계: 모델B 결과가 있으면 모델C(통합)로 병합
+      if (modelBResult) {
+        try {
+          const integrationPrompt = `[주 분석]\n${modelAResult}\n\n[보완 관점]\n${modelBResult}\n\n위 두 분석을 통합하라. 구조: [사용된 주요 컬럼] / [핵심 관찰] / [결론 및 시사점] / [주의 사항]. 보완 관점 중 가치 있는 것만 포함할 것.`;
+          const integrated = await generateTextPrimary({
+            systemPrompt,
+            userPrompt: integrationPrompt,
+            temperature: 0.2,
+            maxTokens: 1100,
+          });
+          return res.json({ insight: integrated });
+        } catch {
+          // 통합 실패 → 모델A 단독 결과 사용
+        }
+      }
+
+      res.json({ insight: modelAResult });
     } catch (err) {
       console.error("Insight generation error:", err);
       res.status(500).json({ message: "인사이트 생성에 실패했습니다." });

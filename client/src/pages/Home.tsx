@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import type { Dataset, ColumnInfo } from "@shared/schema";
 import { canEnableInference } from "@shared/inference";
-import { extractColumnsFromSql } from "@/lib/insight";
+import { scanColumnsInSql, isAnalyzableColumn } from "@/lib/insight";
 
 interface SampleQuestionsResponse {
   questions: string[];
@@ -167,24 +167,16 @@ export default function Home() {
 
   // 인사이트 활성화 조건 계산
   const inferenceStatus = useMemo(() => {
-    if (!selectedDatasetId || !datasetsList) {
-      return canEnableInference({
-        recentUniqueQuestionCount: 0,
-        analyzableColumnCount: 0,
-        distinctUsedAnalyzableColumns: 0,
-        datasetRowCount: 0,
-      });
-    }
+    const zero = canEnableInference({
+      recentUniqueQuestionCount: 0,
+      analyzableColumnCount: 0,
+      distinctUsedAnalyzableColumns: 0,
+      datasetRowCount: 0,
+    });
+    if (!selectedDatasetId || !datasetsList) return zero;
 
     const dataset = datasetsList.find((d) => d.id === selectedDatasetId);
-    if (!dataset) {
-      return canEnableInference({
-        recentUniqueQuestionCount: 0,
-        analyzableColumnCount: 0,
-        distinctUsedAnalyzableColumns: 0,
-        datasetRowCount: 0,
-      });
-    }
+    if (!dataset) return zero;
 
     const columns: ColumnInfo[] = dataset.columnInfo
       ? typeof dataset.columnInfo === "string"
@@ -192,27 +184,31 @@ export default function Home() {
         : dataset.columnInfo
       : [];
 
-    const analyzableColumns = columns.filter((c) => c.type === "number");
-    const analyzableColumnNames = analyzableColumns.map((c) => c.name);
+    const analyzableColumnNames = columns.filter(isAnalyzableColumn).map((c) => c.name);
 
-    const sqlMessages = messages.filter((m) => m.role === "assistant" && m.sql?.trim());
+    // 최근 15개 SQL 메시지만 사용
+    const sqlMessages = messages
+      .filter((m) => m.role === "assistant" && m.sql?.trim())
+      .slice(-15);
     const uniqueSqls = new Set(sqlMessages.map((m) => m.sql));
 
-    const usedColumns = new Set<string>();
+    // 컬럼별 등장 횟수 카운트
+    const usedColumnCounts: Record<string, number> = {};
     for (const msg of sqlMessages) {
-      for (const col of extractColumnsFromSql(msg.sql || "")) {
-        if (analyzableColumnNames.includes(col)) usedColumns.add(col);
+      for (const col of scanColumnsInSql(msg.sql || "", analyzableColumnNames)) {
+        usedColumnCounts[col] = (usedColumnCounts[col] || 0) + 1;
       }
     }
 
     return canEnableInference({
       recentUniqueQuestionCount: uniqueSqls.size,
-      analyzableColumnCount: analyzableColumns.length,
-      distinctUsedAnalyzableColumns: usedColumns.size,
+      analyzableColumnCount: analyzableColumnNames.length,
+      distinctUsedAnalyzableColumns: Object.keys(usedColumnCounts).length,
       datasetRowCount: dataset.rowCount,
     });
   }, [selectedDatasetId, datasetsList, messages]);
 
+  // 사용 빈도 내림차순 정렬된 분석 컬럼 목록 (프롬프트 구성용)
   const usedAnalyzableColumnsList = useMemo(() => {
     if (!selectedDatasetId || !datasetsList) return [];
     const dataset = datasetsList.find((d) => d.id === selectedDatasetId);
@@ -221,15 +217,19 @@ export default function Home() {
       typeof dataset.columnInfo === "string"
         ? JSON.parse(dataset.columnInfo)
         : dataset.columnInfo;
-    const analyzableNames = columns.filter((c) => c.type === "number").map((c) => c.name);
-    const sqlMessages = messages.filter((m) => m.role === "assistant" && m.sql?.trim());
-    const used = new Set<string>();
+    const analyzableNames = columns.filter(isAnalyzableColumn).map((c) => c.name);
+    const sqlMessages = messages
+      .filter((m) => m.role === "assistant" && m.sql?.trim())
+      .slice(-15);
+    const counts: Record<string, number> = {};
     for (const msg of sqlMessages) {
-      for (const col of extractColumnsFromSql(msg.sql || "")) {
-        if (analyzableNames.includes(col)) used.add(col);
+      for (const col of scanColumnsInSql(msg.sql || "", analyzableNames)) {
+        counts[col] = (counts[col] || 0) + 1;
       }
     }
-    return Array.from(used);
+    return Object.entries(counts)
+      .sort((a, b) => b[1] - a[1])
+      .map(([col]) => col);
   }, [selectedDatasetId, datasetsList, messages]);
 
   const handleInsightResult = useCallback((result: string) => {

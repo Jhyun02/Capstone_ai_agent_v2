@@ -1,4 +1,5 @@
 import type { Message } from "@/hooks/use-chat";
+import type { ColumnInfo } from "@shared/schema";
 
 export const INSIGHT_SYSTEM_PROMPT = `너는 데이터 분석가다.
 아래 제공된 "사용자 질문들, 해당 질문에 대해 실행된 SQL, 그리고 그 결과 요약"만을 근거로 인사이트를 도출해야 한다.
@@ -170,12 +171,48 @@ ${usedAnalyzableColumnsList.map((c) => `- ${c}`).join("\n")}`;
   return prompt;
 }
 
-export function extractColumnsFromSql(sql: string): string[] {
-  const columns: string[] = [];
-  const pattern = /data->>'([^']+)'/g;
-  let match;
-  while ((match = pattern.exec(sql)) !== null) {
-    if (!columns.includes(match[1])) columns.push(match[1]);
-  }
-  return columns;
+// ID계열·메타 컬럼 제외 기준으로 분석 가능한 컬럼 판별
+export function isAnalyzableColumn(c: ColumnInfo): boolean {
+  const name = c.name.toLowerCase();
+  if (["id", "uuid", "index"].includes(name)) return false;
+  if (name.endsWith("_id") || name.startsWith("id_")) return false;
+  if (name.includes("uuid") || name.includes("guid")) return false;
+  if (
+    name.includes("json") ||
+    name.includes("blob") ||
+    name.includes("payload") ||
+    name.includes("raw_content")
+  )
+    return false;
+  if (
+    name.includes("desc") ||
+    name.includes("description") ||
+    name.includes("content") ||
+    name.includes("text") ||
+    name.includes("note") ||
+    name.includes("comment") ||
+    name.includes("remarks")
+  )
+    return false;
+  if (
+    c.type === "text" &&
+    (name.includes("long") ||
+      name.includes("free") ||
+      name.includes("raw") ||
+      name.includes("json") ||
+      name.includes("blob"))
+  )
+    return false;
+  return true;
+}
+
+// SQL 텍스트에서 columnNames 중 실제 등장하는 컬럼 반환
+// \b{col}\b (단어 경계) + "{col}" (DuckDB 따옴표 케이스) 둘 다 검사
+export function scanColumnsInSql(sql: string, columnNames: string[]): string[] {
+  const lowerSql = sql.toLowerCase();
+  return columnNames.filter((col) => {
+    const escaped = col.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").toLowerCase();
+    const pattern = new RegExp(`\\b${escaped}\\b|"${escaped}"`, "i");
+    return pattern.test(lowerSql);
+  });
 }
