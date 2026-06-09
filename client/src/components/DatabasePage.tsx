@@ -57,7 +57,7 @@ interface Dataset {
   id: number;
   name: string;
   fileName: string;
-  dataType: 'structured' | 'unstructured';
+  dataType: 'structured';
   rowCount: number;
   columnInfo: string | null;
   description: string | null;

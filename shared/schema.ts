@@ -108,28 +108,8 @@ export const structuredData = pgTable(
   }),
 );
 
-// [비정형 데이터 테이블]
-// 검색/RAG용: 텍스트 원문(rawContent)과 검색용 텍스트(searchText)를 분리하여 저장
-export const unstructuredData = pgTable(
-  "unstructured_data",
-  {
-    id: serial("id").primaryKey(),
-    datasetId: integer("dataset_id").references(() => datasets.id, {
-      onDelete: "cascade",
-    }),
-    rowIndex: integer("row_index").notNull(),
-    rawContent: text("raw_content"), // Original text content
-    metadata: jsonb("metadata"), // JSONB for metadata
-    searchText: text("search_text"), // Normalized text for search
-  },
-  (table) => ({
-    datasetIdIdx: index("unstructured_data_dataset_id_idx").on(table.datasetId),
-  }),
-);
-
 export const datasetsRelations = relations(datasets, ({ many }) => ({
   structuredRows: many(structuredData),
-  unstructuredRows: many(unstructuredData),
 }));
 
 export const structuredDataRelations = relations(structuredData, ({ one }) => ({
@@ -139,16 +119,6 @@ export const structuredDataRelations = relations(structuredData, ({ one }) => ({
   }),
 }));
 
-export const unstructuredDataRelations = relations(
-  unstructuredData,
-  ({ one }) => ({
-    dataset: one(datasets, {
-      fields: [unstructuredData.datasetId],
-      references: [datasets.id],
-    }),
-  }),
-);
-
 export const insertDatasetSchema = createInsertSchema(datasets).omit({
   id: true,
   createdAt: true,
@@ -157,14 +127,10 @@ export const insertDatasetSchema = createInsertSchema(datasets).omit({
 export const insertStructuredDataSchema = createInsertSchema(
   structuredData,
 ).omit({ id: true });
-export const insertUnstructuredDataSchema = createInsertSchema(
-  unstructuredData,
-).omit({ id: true });
 
 export type Dataset = typeof datasets.$inferSelect;
 export type InsertDataset = z.infer<typeof insertDatasetSchema>;
 export type StructuredDataRow = typeof structuredData.$inferSelect;
-export type UnstructuredDataRow = typeof unstructuredData.$inferSelect;
 
 // === API TYPES ===
 
@@ -183,7 +149,7 @@ export interface SqlChatResponse {
 
 export interface DatasetUploadRequest {
   name: string;
-  dataType: "structured" | "unstructured";
+  dataType: "structured";
   description?: string;
 }
 

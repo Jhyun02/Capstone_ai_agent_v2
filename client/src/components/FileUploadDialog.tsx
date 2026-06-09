@@ -2,8 +2,8 @@ import { useState, useRef } from "react";
 import {
   X,
   FileSpreadsheet,
-  Database,
   FileText,
+  Database,
   Loader2,
   Shield,
   Save,
@@ -35,9 +35,7 @@ export function FileUploadDialog({
 }: FileUploadDialogProps) {
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState("");
-  const [dataType, setDataType] = useState<"structured" | "unstructured">(
-    "structured",
-  );
+  const dataType = "structured" as const;
   const [encoding, setEncoding] = useState("utf-8");
   const [anonymize, setAnonymize] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -117,7 +115,6 @@ export function FileUploadDialog({
   const resetForm = () => {
     setFile(null);
     setName("");
-    setDataType("structured");
     setEncoding("utf-8");
     setAnonymize(false);
     if (fileInputRef.current) {
@@ -228,7 +225,7 @@ export function FileUploadDialog({
             />
           </div>
 
-          <div className="flex items-center justify-between p-4 bg-background border border-border rounded-lg">
+          <div className="flex items-center justify-between p-4 bg-background border border-border rounded-lg opacity-60">
             <div className="flex items-center gap-3">
               <div className="p-2 rounded-full bg-muted">
                 <Shield className="w-4 h-4 text-muted-foreground" />
@@ -236,6 +233,7 @@ export function FileUploadDialog({
               <div>
                 <p className="text-sm font-medium text-foreground">
                   개인정보 가명처리
+                  <span className="ml-2 text-xs font-normal text-muted-foreground bg-muted px-1.5 py-0.5 rounded">준비 중</span>
                 </p>
                 <p className="text-xs text-muted-foreground">
                   이름, 전화번호, 주민번호, 이메일 등을 자동으로 마스킹합니다
@@ -243,48 +241,25 @@ export function FileUploadDialog({
               </div>
             </div>
             <Switch
-              checked={anonymize}
-              onCheckedChange={setAnonymize}
+              checked={false}
+              disabled
               data-testid="switch-anonymize"
             />
           </div>
 
           <div className="space-y-2">
             <Label className="text-sm text-muted-foreground">데이터 타입</Label>
-            <Select
-              value={dataType}
-              onValueChange={(v) =>
-                setDataType(v as "structured" | "unstructured")
-              }
-            >
-              <SelectTrigger
-                className="w-full bg-background border-border"
-                data-testid="select-data-type"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="structured" data-testid="option-structured">
-                  <div className="flex items-center gap-2">
-                    <Database className="w-4 h-4" />
-                    <span>정형 데이터 (통계/분석용 - 엑셀, CSV)</span>
-                  </div>
-                </SelectItem>
-                <SelectItem
-                  value="unstructured"
-                  data-testid="option-unstructured"
-                >
-                  <div className="flex items-center gap-2">
-                    <FileText className="w-4 h-4" />
-                    <span>비정형 데이터 (텍스트 검색용)</span>
-                  </div>
-                </SelectItem>
-              </SelectContent>
-            </Select>
+            <div className="flex items-center gap-2 p-2 rounded border border-border bg-background">
+              <Database className="w-4 h-4" />
+              <span className="text-sm">정형 데이터 (통계/분석용 - CSV)</span>
+            </div>
+            <div className="flex items-center gap-2 p-2 rounded border border-dashed border-border bg-background opacity-50">
+              <FileText className="w-4 h-4" />
+              <span className="text-sm">비정형 데이터 (텍스트 검색용)</span>
+              <span className="text-xs text-muted-foreground bg-muted px-1.5 py-0.5 rounded ml-auto">준비 중</span>
+            </div>
             <p className="text-xs text-muted-foreground">
-              {dataType === "structured"
-                ? "판매 데이터, 재고 목록 등 행과 열이 뚜렷한 데이터입니다. SQL을 사용해 정확한 수치를 계산합니다."
-                : "리뷰, 뉴스 기사, 보고서 등 줄글로 된 데이터입니다. 내용을 검색하고 요약하는 데 사용됩니다."}
+              현재 정형 데이터(CSV)만 지원합니다. 비정형 데이터 분석은 추후 지원 예정입니다.
             </p>
           </div>
 

@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Korean-language SQL chatbot that converts natural language questions into SQL queries and executes them against user-uploaded CSV datasets or sample business data. Supports RAG (Retrieval-Augmented Generation) for document knowledge bases, with both cloud (OpenRouter) and local (Ollama) AI model modes.
+Korean-language SQL chatbot that converts natural language questions into SQL queries and executes them against user-uploaded CSV datasets or sample business data. Supports both cloud (OpenRouter) and local (Ollama) AI model modes.
 
 ## Commands
 
@@ -42,16 +42,10 @@ No test framework is configured.
 
 **Dataset storage**: Uploaded CSVs are stored as DuckDB tables (`dataset_{id}`) via `server/duckdb-service.ts`. Each dataset gets its own table with real columns (no JSONB). PostgreSQL stores metadata (`datasets` table) and quality metrics. Access pattern: `SELECT "컬럼명" FROM dataset_9`.
 
-**RAG pipeline** (`/api/rag/query`):
-- Documents (PDF/DOC/DOCX/PPT) parsed by `server/document-parser.ts` with Tesseract.js OCR fallback
-- Chunked (500 tokens, 50-token overlap) and stored in `document_chunks` table
-- Keyword-based search (no vector embeddings) in `server/embedding-service.ts`
-- RAG model managed separately in `server/rag-service.ts`
-
 **State management**:
 - Server state: React Query with `staleTime: Infinity`
 - Conversations: localStorage (max 20 conversations, 80 messages each)
-- Settings (AI model, temperature, RAG toggle): localStorage
+- Settings (AI model, temperature): localStorage
 
 ## Key Files
 
@@ -61,10 +55,9 @@ No test framework is configured.
 | `shared/routes.ts` | Zod schemas for API request/response validation |
 | `server/routes.ts` | All API route handlers |
 | `server/duckdb-service.ts` | DuckDB analytics integration |
-| `server/rag-service.ts` | RAG query execution + model switching |
 | `server/ollama-service.ts` | Local Ollama model integration |
 | `client/src/pages/Home.tsx` | Main chat interface (~500 lines) |
-| `client/src/hooks/use-chat.ts` | Mutation hooks for `/api/sql-chat` and `/api/rag/query` |
+| `client/src/hooks/use-chat.ts` | Mutation hooks for `/api/sql-chat` |
 | `script/build.ts` | Custom esbuild bundler for production |
 
 ## Environment Variables

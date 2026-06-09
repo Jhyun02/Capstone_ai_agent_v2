@@ -9,7 +9,6 @@ import multer from "multer";
 import Papa from "papaparse";
 import {
   datasets,
-  unstructuredData,
   datasetQualityMetrics,
   type ColumnInfo,
   type SemanticRole,
@@ -178,13 +177,6 @@ async function buildDynamicSchema(targetDatasetId?: number): Promise<{ schema: s
           if (qualityContext) {
             schema += `\n${qualityContext}\n`;
           }
-        } else if (dataset.dataType === "unstructured") {
-          schema += `설명: ${dataset.description || dataset.fileName} (비정형 텍스트 데이터, 키워드 검색 지원)\n`;
-          schema += "| 컬럼명 | 타입 | 설명 |\n";
-          schema += "|--------|------|------|\n";
-          schema += "| raw_content | TEXT | 원본 텍스트 |\n";
-          schema += "| search_text | TEXT | 검색용 텍스트 (소문자) |\n";
-          schema += `\n쿼리 예시: SELECT raw_content FROM unstructured_data WHERE dataset_id = ${dataset.id} AND search_text LIKE '%검색어%'\n`;
         }
       }
     }
@@ -261,11 +253,6 @@ export async function registerRoutes(
         ? await qualityService.getProvenanceInfo(datasetId)
         : null;
 
-      let provenanceInstruction = "";
-      if (provenance && provenance.qualityScore >= 0) {
-        provenanceInstruction = `\n- 답변 마지막에 "---출처---"를 적고 다음 정보를 한 줄로 요약: 데이터셋: ${provenance.datasetName}, 품질 점수: ${provenance.qualityScore}/100${provenance.warnings.length > 0 ? `, 주의: ${provenance.warnings.slice(0, 2).join("; ")}` : ""}`;
-      }
-
       const summaryPrompt = `
 사용자 질문: "${message}"
 실행된 SQL: "${pipelineResult.generatedSql}"
@@ -275,7 +262,7 @@ export async function registerRoutes(
 - 데이터를 기반으로 사용자 질문에 친절하게 한국어로 답변
 - 숫자는 천 단위 구분자(,)만 적용하여 원본값 그대로 표시할 것 (COUNT: 10000 → "10,000건" / SUM: 825136460 → "825,136,460원" / AVG: 소수점은 반올림하여 정수로 표시) — 만·억 등 한국어 단위로 변환 절대 금지
 - 데이터가 없으면 "조회된 데이터가 없습니다"라고 안내
-- SQL이나 기술 용어 사용 금지, 결과만 자연스럽게 설명${provenanceInstruction}
+- SQL이나 기술 용어 사용 금지, 결과만 자연스럽게 설명
 - 답변 마지막에 "---추천 질문---"이라고 적고, 이어서 데이터 분석에 도움이 될만한 후속 질문 3가지를 줄바꿈으로 구분하여 작성해줘.
 `;
 
@@ -378,11 +365,6 @@ export async function registerRoutes(
 
       sendEvent("step", { step: "summarizing", label: "답변 생성 중..." });
 
-      let provenanceInstruction = "";
-      if (provenance && provenance.qualityScore >= 0) {
-        provenanceInstruction = `\n- 답변 마지막에 "---출처---"를 적고 다음 정보를 한 줄로 요약: 데이터셋: ${provenance.datasetName}, 품질 점수: ${provenance.qualityScore}/100${provenance.warnings.length > 0 ? `, 주의: ${provenance.warnings.slice(0, 2).join("; ")}` : ""}`;
-      }
-
       const summaryPrompt = `
 사용자 질문: "${message}"
 실행된 SQL: "${pipelineResult.generatedSql}"
@@ -392,7 +374,7 @@ export async function registerRoutes(
 - 데이터를 기반으로 사용자 질문에 친절하게 한국어로 답변
 - 숫자는 천 단위 구분자(,)만 적용하여 원본값 그대로 표시할 것 (COUNT: 10000 → "10,000건" / SUM: 825136460 → "825,136,460원" / AVG: 소수점은 반올림하여 정수로 표시) — 만·억 등 한국어 단위로 변환 절대 금지
 - 데이터가 없으면 "조회된 데이터가 없습니다"라고 안내
-- SQL이나 기술 용어 사용 금지, 결과만 자연스럽게 설명${provenanceInstruction}
+- SQL이나 기술 용어 사용 금지, 결과만 자연스럽게 설명
 `;
 
       let answer = "결과를 확인해 주세요.";
@@ -478,25 +460,9 @@ export async function registerRoutes(
       const ds = dataset[0];
       let rows: any[] = [];
 
-      if (ds.dataType === "structured") {
-        rows = await duckdb.executeQuery(
-          `SELECT * FROM "dataset_${id}" LIMIT ${limit} OFFSET ${offset}`,
-        );
-      } else {
-        // Unstructured data from PostgreSQL
-        const result = await db
-          .select()
-          .from(unstructuredData)
-          .where(eq(unstructuredData.datasetId, id))
-          .orderBy(unstructuredData.rowIndex)
-          .limit(limit)
-          .offset(offset);
-        rows = result.map((r) => ({
-          _id: r.id,
-          _content: r.rawContent,
-          _metadata: r.metadata,
-        }));
-      }
+      rows = await duckdb.executeQuery(
+        `SELECT * FROM "dataset_${id}" LIMIT ${limit} OFFSET ${offset}`,
+      );
 
       res.json({
         dataset: ds,
@@ -849,35 +815,13 @@ export async function registerRoutes(
         .returning();
 
       // Insert data rows
-      if (dataType === "structured" && columnInfo) {
+      if (columnInfo) {
         await duckdb.createTableFromCSV(newDataset.id, csvContent, columnInfo);
-      } else {
-        // [차이점 3] 비정형 데이터 처리
-        // 목적: 텍스트 기반의 의미 검색 및 RAG(검색 증강 생성)
-        // 방식: 행의 모든 값을 하나의 텍스트로 병합하여 저장
-        const batchSize = 100;
-        for (let i = 0; i < rows.length; i += batchSize) {
-          const batch = rows.slice(i, i + batchSize).map((row, idx) => {
-            // 모든 컬럼의 값을 공백으로 연결하여 하나의 텍스트 덩어리로 만듦
-            const content = Object.values(row).join(" ").trim();
-            return {
-              datasetId: newDataset.id,
-              rowIndex: i + idx,
-              rawContent: content,
-              metadata: row,
-              searchText: content.toLowerCase(),
-            };
-          });
-          await db.insert(unstructuredData).values(batch);
-        }
       }
 
-      // DCAT 3.0 DQV 품질 분석 비동기 트리거 (정형 데이터만)
-      if (dataType === "structured") {
-        qualityService.computeQualityMetrics(newDataset.id).catch((err) =>
-          console.error("[DQV] 품질 분석 실패:", err),
-        );
-      }
+      qualityService.computeQualityMetrics(newDataset.id).catch((err) =>
+        console.error("[DQV] 품질 분석 실패:", err),
+      );
 
       res.json({
         message: "Dataset uploaded successfully",
@@ -1063,11 +1007,7 @@ export async function registerRoutes(
         const datasetName = dataset.name;
         const questions: string[] = [];
 
-        if (dataset.dataType === "unstructured") {
-          questions.push(`${datasetName}의 내용을 요약해줘`);
-          questions.push(`${datasetName}의 핵심 주제가 뭐야?`);
-          questions.push(`${datasetName}에 어떤 내용이 포함되어 있어?`);
-        } else if (dataset.columnInfo) {
+        if (dataset.columnInfo) {
           try {
             const columns: ColumnInfo[] = JSON.parse(dataset.columnInfo);
 

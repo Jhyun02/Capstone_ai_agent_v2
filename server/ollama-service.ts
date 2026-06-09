@@ -85,7 +85,7 @@ const OLLAMA_OPTIMIZED_OPTIONS = {
   num_batch: 512,   // 프롬프트 병렬 평가
 };
 
-// 텍스트 생성 (RAG용, SQL 생성 등 짧은 응답용)
+// 텍스트 생성 (SQL 생성 등 짧은 응답용)
 export async function generateWithOllama(
   model: string,
   prompt: string,

@@ -27,8 +27,8 @@ export interface FallbackConfig {
 }
 
 let fallbackConfig: FallbackConfig = {
-  type: "external",
-  localModel: "",
+  type: "local",
+  localModel: "llama3",
   externalModel: DEFAULT_OPENROUTER_MODEL,
 };
 
