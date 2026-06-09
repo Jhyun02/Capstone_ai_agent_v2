@@ -1,5 +1,5 @@
-import { useEffect } from "react";
-import { X, Loader2, Brain } from "lucide-react";
+import { useEffect, useState } from "react";
+import { X, Loader2, Brain, Copy, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 interface InsightOverlayProps {
@@ -17,6 +17,8 @@ export function InsightOverlay({
   result,
   onClose,
 }: InsightOverlayProps) {
+  const [copied, setCopied] = useState(false);
+
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -24,6 +26,13 @@ export function InsightOverlay({
     if (isOpen) document.addEventListener("keydown", handleEsc);
     return () => document.removeEventListener("keydown", handleEsc);
   }, [isOpen, onClose]);
+
+  const handleCopy = async () => {
+    if (!result) return;
+    await navigator.clipboard.writeText(result);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
 
   if (!isOpen) return null;
 
@@ -68,8 +77,12 @@ export function InsightOverlay({
         {/* Footer */}
         {!isLoading && result && (
           <div className="px-6 py-3 border-t shrink-0 flex justify-end">
-            <Button variant="outline" size="sm" disabled>
-              Word 저장 (준비 중)
+            <Button variant="outline" size="sm" onClick={handleCopy}>
+              {copied ? (
+                <><Check className="w-4 h-4 mr-1.5" />복사됨</>
+              ) : (
+                <><Copy className="w-4 h-4 mr-1.5" />클립보드에 복사</>
+              )}
             </Button>
           </div>
         )}

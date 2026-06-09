@@ -192,7 +192,7 @@ function buildErrorSpecificPrompt(
 
   const hints: Record<SqlErrorType, string> = {
     SCHEMA_MISMATCH: `HINT: 사용 가능한 컬럼 목록: [${columnNames.join(", ")}]\n컬럼은 반드시 큰따옴표로 감싸서 "컬럼명" 형태로 접근하세요. 스키마에 없는 컬럼은 사용할 수 없습니다.\n한글 컬럼명을 영어로 번역하지 마세요!`,
-    SYNTAX_ERROR: `HINT: DuckDB SQL 문법을 정확히 따르세요. 한글 컬럼명은 큰따옴표로 감싸세요.`,
+    SYNTAX_ERROR: `HINT: DuckDB SQL 문법을 정확히 따르세요. 한글 컬럼명은 큰따옴표로 감싸세요.\n조건부 집계는 SUM(CASE WHEN condition THEN 1 ELSE 0 END)를 사용하세요.\nBOOLEAN 비교는 true/false를 사용하세요 (문자열 'TRUE' 금지).`,
     UNKNOWN: `HINT: 에러 메시지를 참고하여 SQL을 수정하세요.\n사용 가능한 컬럼: [${columnNames.join(", ")}]`,
   };
 
@@ -262,7 +262,10 @@ Rules:
 4. Use LIMIT for "top", "best", "most" queries
 5. CRITICAL: Use exact column names from schema AS-IS. NEVER translate, abbreviate, or modify column names in any way.
 6. For numeric aggregation, use functions directly: AVG("금액"), SUM("금액") — no CAST needed
-7. DuckDB syntax: use ILIKE for case-insensitive search, regexp_matches() for regex`;
+7. DuckDB syntax: use ILIKE for case-insensitive search, regexp_matches() for regex
+8. Conditional counting: NEVER use COUNT(col = 'value'). Use SUM(CASE WHEN col = 'value' THEN 1 ELSE 0 END)
+9. Ratio/percentage: use ROUND(SUM(CASE WHEN condition THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1)
+10. BOOLEAN columns: compare with true/false (not 'TRUE'/'FALSE' strings). Example: WHERE "housing" = true`;
 }
 
 // === fixSqlWithLLM ===
